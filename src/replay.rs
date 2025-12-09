@@ -1,3 +1,5 @@
+use crate::config::CommandConfig;
+use crate::grouped::{Group, GroupedRecording};
 use crate::terminal::TerminalEmulator;
 use crate::types::Recording;
 use anyhow::{Context, Result};
@@ -29,6 +31,10 @@ const SURFACE_BRIGHT: Color = Color::Rgb(68, 71, 90); // Lighter surface
 const TEXT: Color = Color::Rgb(248, 248, 242);        // Off-white
 const TEXT_DIM: Color = Color::Rgb(98, 114, 164);     // Muted purple-gray
 const BORDER: Color = Color::Rgb(68, 71, 90);         // Border color
+const HIGHLIGHT_BG: Color = Color::Rgb(55, 58, 75);   // Highlighted row background
+
+// Spinner characters for loading animation
+const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 pub fn run(path: &Path) -> Result<()> {
     if !io::stdout().is_terminal() {
@@ -38,6 +44,10 @@ pub fn run(path: &Path) -> Result<()> {
     let recording = Recording::load(&path.to_path_buf())
         .with_context(|| format!("Failed to load recording from {}", path.display()))?;
 
+    // Check if we have a config for this command
+    let command_name = recording.command.first().map(|s| s.as_str()).unwrap_or("unknown");
+    let config = CommandConfig::load(command_name);
+
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
@@ -45,7 +55,11 @@ pub fn run(path: &Path) -> Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let result = run_app(&mut terminal, recording);
+    let result = if let Some(config) = config {
+        run_grouped_app(&mut terminal, recording, config)
+    } else {
+        run_linear_app(&mut terminal, recording)
+    };
 
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
@@ -54,7 +68,11 @@ pub fn run(path: &Path) -> Result<()> {
     result
 }
 
-struct App {
+// =============================================================================
+// Linear (original) replay mode
+// =============================================================================
+
+struct LinearApp {
     recording: Recording,
     position_ms: u64,
     speed: f64,
@@ -66,7 +84,7 @@ struct App {
     scroll_offset: usize,
 }
 
-impl App {
+impl LinearApp {
     fn new(recording: Recording) -> Self {
         let width = recording.terminal_size.cols as usize;
         let height = recording.terminal_size.rows as usize;
@@ -202,13 +220,13 @@ impl App {
     }
 }
 
-fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, recording: Recording) -> Result<()> {
-    let mut app = App::new(recording);
+fn run_linear_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, recording: Recording) -> Result<()> {
+    let mut app = LinearApp::new(recording);
 
     loop {
         app.update();
 
-        terminal.draw(|f| ui(f, &mut app))?;
+        terminal.draw(|f| ui_linear(f, &mut app))?;
 
         if event::poll(Duration::from_millis(16))? {
             if let Event::Key(key) = event::read()? {
@@ -242,8 +260,281 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, recording: Rec
     }
 }
 
-fn ui(f: &mut Frame, app: &mut App) {
-    // Main background
+// =============================================================================
+// Grouped replay mode
+// =============================================================================
+
+struct GroupedApp {
+    grouped: GroupedRecording,
+    position_ms: u64,
+    speed: f64,
+    paused: bool,
+    last_frame: Instant,
+    show_help: bool,
+    selected_group: usize,
+    scroll_offset: usize,
+    spinner_frame: usize,
+    // For toggling between views
+    show_raw: bool,
+    emulator: TerminalEmulator,
+    next_event_idx: usize,
+}
+
+impl GroupedApp {
+    fn new(recording: Recording, config: CommandConfig) -> Self {
+        let width = recording.terminal_size.cols as usize;
+        let height = recording.terminal_size.rows as usize;
+        let grouped = GroupedRecording::from_recording(recording, &config);
+
+        Self {
+            grouped,
+            position_ms: 0,
+            speed: 1.0,
+            paused: true,
+            last_frame: Instant::now(),
+            show_help: false,
+            selected_group: 0,
+            scroll_offset: 0,
+            spinner_frame: 0,
+            show_raw: false,
+            emulator: TerminalEmulator::new(width, height),
+            next_event_idx: 0,
+        }
+    }
+
+    fn duration_ms(&self) -> u64 {
+        self.grouped.recording.duration_ms
+    }
+
+    fn progress(&self) -> f64 {
+        if self.duration_ms() == 0 {
+            1.0
+        } else {
+            self.position_ms as f64 / self.duration_ms() as f64
+        }
+    }
+
+    fn update(&mut self) {
+        // Update spinner
+        if !self.paused {
+            self.spinner_frame = (self.spinner_frame + 1) % SPINNER.len();
+        }
+
+        if self.paused {
+            self.last_frame = Instant::now();
+            return;
+        }
+
+        let now = Instant::now();
+        let delta = now.duration_since(self.last_frame);
+        self.last_frame = now;
+
+        let advance_ms = (delta.as_millis() as f64 * self.speed) as u64;
+        let new_position = (self.position_ms + advance_ms).min(self.duration_ms());
+
+        // Process emulator events up to new position
+        while self.next_event_idx < self.grouped.recording.events.len() {
+            let event = &self.grouped.recording.events[self.next_event_idx];
+            if event.time_ms > new_position {
+                break;
+            }
+            self.emulator.process(&event.data);
+            self.next_event_idx += 1;
+        }
+
+        self.position_ms = new_position;
+
+        // Update selected group to current playing group
+        for (i, group) in self.grouped.groups.iter().enumerate() {
+            if group.is_active(self.position_ms) {
+                self.selected_group = i;
+                break;
+            }
+        }
+
+        if self.position_ms >= self.duration_ms() {
+            self.paused = true;
+        }
+    }
+
+    fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        self.last_frame = Instant::now();
+    }
+
+    fn speed_up(&mut self) {
+        self.speed = (self.speed * 2.0).min(16.0);
+    }
+
+    fn speed_down(&mut self) {
+        self.speed = (self.speed / 2.0).max(0.125);
+    }
+
+    fn skip_forward(&mut self) {
+        self.seek_to(self.position_ms.saturating_add(5000));
+    }
+
+    fn skip_backward(&mut self) {
+        self.seek_to(self.position_ms.saturating_sub(5000));
+    }
+
+    fn seek_to(&mut self, position_ms: u64) {
+        let target = position_ms.min(self.duration_ms());
+
+        // Handle emulator seeking
+        if target < self.position_ms {
+            // Seeking backwards - reset and replay
+            self.emulator.reset();
+            self.next_event_idx = 0;
+        }
+
+        // Process events up to target
+        while self.next_event_idx < self.grouped.recording.events.len() {
+            let event = &self.grouped.recording.events[self.next_event_idx];
+            if event.time_ms > target {
+                break;
+            }
+            self.emulator.process(&event.data);
+            self.next_event_idx += 1;
+        }
+
+        self.position_ms = target;
+
+        // Update selected group to visible groups only
+        self.selected_group = 0;
+        for (i, group) in self.grouped.groups.iter().enumerate() {
+            if group.start_ms <= self.position_ms {
+                if group.is_active(self.position_ms) {
+                    self.selected_group = i;
+                    break;
+                }
+                self.selected_group = i;
+            }
+        }
+    }
+
+    fn toggle_view(&mut self) {
+        self.show_raw = !self.show_raw;
+        self.scroll_offset = 0;
+    }
+
+    fn restart(&mut self) {
+        self.position_ms = 0;
+        self.selected_group = 0;
+        self.emulator.reset();
+        self.next_event_idx = 0;
+    }
+
+    fn go_to_end(&mut self) {
+        self.position_ms = self.duration_ms();
+        if !self.grouped.groups.is_empty() {
+            self.selected_group = self.grouped.groups.len() - 1;
+        }
+    }
+
+    fn scrub(&mut self, percent: f64) {
+        let target = (self.duration_ms() as f64 * percent.clamp(0.0, 1.0)) as u64;
+        self.seek_to(target);
+    }
+
+    fn select_next(&mut self) {
+        // Only navigate to groups that have started
+        let visible_count = self.grouped.groups.iter()
+            .filter(|g| g.start_ms <= self.position_ms)
+            .count();
+        if self.selected_group < visible_count.saturating_sub(1) {
+            self.selected_group += 1;
+        }
+    }
+
+    fn select_prev(&mut self) {
+        if self.selected_group > 0 {
+            self.selected_group -= 1;
+        }
+    }
+
+    fn toggle_collapse(&mut self) {
+        if let Some(group) = self.grouped.groups.get_mut(self.selected_group) {
+            group.collapsed = !group.collapsed;
+        }
+    }
+
+    fn expand_all(&mut self) {
+        for group in &mut self.grouped.groups {
+            group.collapsed = false;
+        }
+    }
+
+    fn collapse_all(&mut self) {
+        for group in &mut self.grouped.groups {
+            group.collapsed = true;
+        }
+    }
+
+    fn current_group(&self) -> Option<&Group> {
+        // Find the group that contains the current position
+        for group in &self.grouped.groups {
+            if group.is_active(self.position_ms) {
+                return Some(group);
+            }
+        }
+        None
+    }
+}
+
+fn run_grouped_app(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    recording: Recording,
+    config: CommandConfig,
+) -> Result<()> {
+    let mut app = GroupedApp::new(recording, config);
+
+    loop {
+        app.update();
+
+        terminal.draw(|f| ui_grouped(f, &mut app))?;
+
+        if event::poll(Duration::from_millis(50))? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind == KeyEventKind::Press {
+                    match key.code {
+                        KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+                        KeyCode::Char(' ') => app.toggle_pause(),
+                        KeyCode::Char('+') | KeyCode::Char('=') => app.speed_up(),
+                        KeyCode::Char('-') | KeyCode::Char('_') => app.speed_down(),
+                        KeyCode::Right | KeyCode::Char('l') => app.skip_forward(),
+                        KeyCode::Left | KeyCode::Char('h') => app.skip_backward(),
+                        KeyCode::Down | KeyCode::Char('j') => app.select_next(),
+                        KeyCode::Up | KeyCode::Char('k') => app.select_prev(),
+                        KeyCode::Enter => app.toggle_collapse(),
+                        KeyCode::Char('a') => app.expand_all(),
+                        KeyCode::Char('A') => app.collapse_all(),
+                        KeyCode::Char('v') => app.toggle_view(),
+                        KeyCode::Home | KeyCode::Char('0') => app.restart(),
+                        KeyCode::End | KeyCode::Char('$') => app.go_to_end(),
+                        KeyCode::Char('?') => app.show_help = !app.show_help,
+                        KeyCode::Char('1') => app.scrub(0.1),
+                        KeyCode::Char('2') => app.scrub(0.2),
+                        KeyCode::Char('3') => app.scrub(0.3),
+                        KeyCode::Char('4') => app.scrub(0.4),
+                        KeyCode::Char('5') => app.scrub(0.5),
+                        KeyCode::Char('6') => app.scrub(0.6),
+                        KeyCode::Char('7') => app.scrub(0.7),
+                        KeyCode::Char('8') => app.scrub(0.8),
+                        KeyCode::Char('9') => app.scrub(0.9),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+// =============================================================================
+// UI Drawing - Linear Mode
+// =============================================================================
+
+fn ui_linear(f: &mut Frame, app: &mut LinearApp) {
     let bg = Block::default().style(Style::default().bg(SURFACE));
     f.render_widget(bg, f.area());
 
@@ -251,54 +542,32 @@ fn ui(f: &mut Frame, app: &mut App) {
         .direction(Direction::Vertical)
         .margin(1)
         .constraints([
-            Constraint::Length(1),  // Header
-            Constraint::Min(5),     // Output
-            Constraint::Length(3),  // Progress
-            Constraint::Length(1),  // Status
+            Constraint::Length(1),
+            Constraint::Min(5),
+            Constraint::Length(3),
+            Constraint::Length(1),
         ])
         .split(f.area());
 
-    draw_header(f, chunks[0], app);
-    draw_output(f, chunks[1], app);
-    draw_progress(f, chunks[2], app);
-    draw_status(f, chunks[3], app);
+    draw_header_linear(f, chunks[0], app);
+    draw_output_linear(f, chunks[1], app);
+    draw_progress_common(f, chunks[2], app.position_ms, app.duration_ms(), app.progress());
+    draw_status_linear(f, chunks[3], app);
 
     if app.show_help {
-        draw_help(f);
+        draw_help_linear(f);
     }
 }
 
-fn draw_header(f: &mut Frame, area: Rect, app: &App) {
-    let command = app.recording.command.join(" ");
-    let exit_code = app.recording.exit_code.map_or_else(
-        || String::from("running"),
-        |code| if code == 0 { String::from("ok") } else { format!("exit {}", code) }
-    );
-
-    let exit_style = match app.recording.exit_code {
-        Some(0) => Style::default().fg(SUCCESS),
-        Some(_) => Style::default().fg(Color::Rgb(255, 85, 85)),
-        None => Style::default().fg(WARNING),
-    };
-
-    let header = Line::from(vec![
-        Span::styled("ribbit", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-        Span::styled(" | ", Style::default().fg(TEXT_DIM)),
-        Span::styled(command, Style::default().fg(TEXT)),
-        Span::styled(" | ", Style::default().fg(TEXT_DIM)),
-        Span::styled(exit_code, exit_style),
-    ]);
-
-    let paragraph = Paragraph::new(header);
-    f.render_widget(paragraph, area);
+fn draw_header_linear(f: &mut Frame, area: Rect, app: &LinearApp) {
+    draw_header_common(f, area, &app.recording);
 }
 
-fn draw_output(f: &mut Frame, area: Rect, app: &mut App) {
+fn draw_output_linear(f: &mut Frame, area: Rect, app: &mut LinearApp) {
     let lines = app.emulator.render();
     let total_lines = lines.len();
     let visible_height = area.height.saturating_sub(2) as usize;
 
-    // Auto-scroll to bottom
     app.scroll_offset = total_lines.saturating_sub(visible_height);
 
     let visible_lines: Vec<Line> = lines
@@ -317,104 +586,25 @@ fn draw_output(f: &mut Frame, area: Rect, app: &mut App) {
     let paragraph = Paragraph::new(visible_lines).block(block);
     f.render_widget(paragraph, area);
 
-    // Scrollbar
     if total_lines > visible_height {
-        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .begin_symbol(None)
-            .end_symbol(None)
-            .track_symbol(Some(symbols::line::VERTICAL))
-            .track_style(Style::default().fg(SURFACE_BRIGHT))
-            .thumb_symbol(symbols::block::FULL)
-            .thumb_style(Style::default().fg(ACCENT_DIM));
-
-        let mut scrollbar_state = ScrollbarState::new(total_lines)
-            .position(app.scroll_offset)
-            .viewport_content_length(visible_height);
-
-        let scrollbar_area = Rect {
-            x: area.x + area.width - 2,
-            y: area.y + 1,
-            width: 1,
-            height: area.height.saturating_sub(2),
-        };
-
-        f.render_stateful_widget(scrollbar, scrollbar_area, &mut scrollbar_state);
+        draw_scrollbar(f, area, total_lines, app.scroll_offset, visible_height);
     }
 }
 
-fn draw_progress(f: &mut Frame, area: Rect, app: &App) {
-    let progress = app.progress();
-    let bar_width = area.width.saturating_sub(4) as usize;
-    let filled = ((bar_width as f64) * progress) as usize;
-
-    // Time display
-    let current = format_duration(app.position_ms);
-    let total = format_duration(app.duration_ms());
-
-    // Build the progress bar as two separate strings
-    let filled_bar: String = (0..filled)
-        .map(|_| symbols::block::FULL)
-        .collect();
-
-    let empty_bar: String = (filled..bar_width)
-        .map(|_| symbols::line::HORIZONTAL)
-        .collect();
-
-    // Progress bar line
-    let progress_line = Line::from(vec![
-        Span::styled(filled_bar, Style::default().fg(ACCENT)),
-        Span::styled(empty_bar, Style::default().fg(SURFACE_BRIGHT)),
-    ]);
-
-    // Time line centered below
-    let time_str = format!("{} / {}", current, total);
-    let time_line = Line::from(vec![
-        Span::styled(time_str, Style::default().fg(TEXT_DIM)),
-    ]);
-
-    let block = Block::default()
-        .borders(Borders::TOP | Borders::BOTTOM)
-        .border_style(Style::default().fg(BORDER))
-        .border_set(symbols::border::Set {
-            top_left: symbols::line::ROUNDED.horizontal,
-            top_right: symbols::line::ROUNDED.horizontal,
-            bottom_left: symbols::line::ROUNDED.horizontal,
-            bottom_right: symbols::line::ROUNDED.horizontal,
-            ..symbols::border::ROUNDED
-        });
-
-    let content = vec![progress_line, time_line];
-    let paragraph = Paragraph::new(content)
-        .block(block)
-        .alignment(Alignment::Center);
-
-    f.render_widget(paragraph, area);
-}
-
-fn draw_status(f: &mut Frame, area: Rect, app: &App) {
+fn draw_status_linear(f: &mut Frame, area: Rect, app: &LinearApp) {
     let (status_text, status_color) = if app.paused {
         ("PAUSED", WARNING)
     } else {
         ("PLAYING", SUCCESS)
     };
 
-    let speed_text = if app.speed == 1.0 {
-        String::from("1x")
-    } else if app.speed >= 1.0 {
-        format!("{}x", app.speed as u32)
-    } else {
-        format!("{:.2}x", app.speed)
-    };
-
+    let speed_text = format_speed(app.speed);
     let divider = Span::styled(" | ", Style::default().fg(SURFACE_BRIGHT));
 
     let status_line = Line::from(vec![
         Span::styled(
             format!(" {} ", status_text),
-            Style::default()
-                .fg(SURFACE)
-                .bg(status_color)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(SURFACE).bg(status_color).add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
         Span::styled(speed_text, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
@@ -442,7 +632,339 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(paragraph, area);
 }
 
-fn draw_help(f: &mut Frame) {
+// =============================================================================
+// UI Drawing - Grouped Mode
+// =============================================================================
+
+fn ui_grouped(f: &mut Frame, app: &mut GroupedApp) {
+    let bg = Block::default().style(Style::default().bg(SURFACE));
+    f.render_widget(bg, f.area());
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .margin(1)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(5),
+            Constraint::Length(3),
+            Constraint::Length(1),
+        ])
+        .split(f.area());
+
+    draw_header_grouped(f, chunks[0], app);
+
+    if app.show_raw {
+        draw_output_raw(f, chunks[1], app);
+    } else {
+        draw_groups(f, chunks[1], app);
+    }
+
+    draw_progress_common(f, chunks[2], app.position_ms, app.duration_ms(), app.progress());
+    draw_status_grouped(f, chunks[3], app);
+
+    if app.show_help {
+        draw_help_grouped(f);
+    }
+}
+
+fn draw_header_grouped(f: &mut Frame, area: Rect, app: &GroupedApp) {
+    draw_header_common(f, area, &app.grouped.recording);
+}
+
+fn draw_output_raw(f: &mut Frame, area: Rect, app: &mut GroupedApp) {
+    let lines = app.emulator.render();
+    let total_lines = lines.len();
+    let visible_height = area.height.saturating_sub(2) as usize;
+
+    // Auto-scroll to bottom
+    app.scroll_offset = total_lines.saturating_sub(visible_height);
+
+    let visible_lines: Vec<Line> = lines
+        .into_iter()
+        .skip(app.scroll_offset)
+        .take(visible_height)
+        .collect();
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(BORDER))
+        .border_set(symbols::border::ROUNDED)
+        .padding(Padding::horizontal(1))
+        .title(Span::styled(" Raw ", Style::default().fg(TEXT_DIM)))
+        .style(Style::default().bg(Color::Rgb(30, 31, 41)));
+
+    let paragraph = Paragraph::new(visible_lines).block(block);
+    f.render_widget(paragraph, area);
+
+    if total_lines > visible_height {
+        draw_scrollbar(f, area, total_lines, app.scroll_offset, visible_height);
+    }
+}
+
+fn draw_groups(f: &mut Frame, area: Rect, app: &mut GroupedApp) {
+    let mut lines: Vec<Line> = Vec::new();
+    let visible_height = area.height.saturating_sub(2) as usize;
+
+    // Only show groups that have started
+    for (idx, group) in app.grouped.groups.iter().enumerate() {
+        // Skip groups that haven't started yet
+        if group.start_ms > app.position_ms {
+            continue;
+        }
+
+        let is_selected = idx == app.selected_group;
+        let is_current = group.is_active(app.position_ms);
+        let is_past = group.is_past(app.position_ms);
+
+        // Group header
+        let collapse_icon = if group.collapsed { "▶" } else { "▼" };
+
+        let spinner_char = if is_current && !app.paused {
+            format!("{} ", SPINNER[app.spinner_frame])
+        } else {
+            String::from("  ")
+        };
+
+        let time_str = format_duration_short(group.start_ms);
+
+        let mut header_spans = vec![
+            Span::styled(
+                spinner_char,
+                Style::default().fg(if is_current { ACCENT } else { SURFACE }),
+            ),
+            Span::styled(
+                format!("{} ", collapse_icon),
+                Style::default().fg(group.color),
+            ),
+            Span::styled(
+                group.summary.clone(),
+                Style::default()
+                    .fg(if is_past { TEXT_DIM } else { TEXT })
+                    .add_modifier(if is_current { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+        ];
+
+        // Calculate padding for right-aligned time
+        let content_width: usize = 2 + 2 + group.summary.len();
+        let available = area.width.saturating_sub(6) as usize;
+        let padding = available.saturating_sub(content_width + time_str.len());
+
+        header_spans.push(Span::raw(" ".repeat(padding)));
+        header_spans.push(Span::styled(time_str, Style::default().fg(TEXT_DIM)));
+
+        let header_style = if is_selected {
+            Style::default().bg(HIGHLIGHT_BG)
+        } else {
+            Style::default()
+        };
+
+        let mut header_line = Line::from(header_spans);
+        header_line.style = header_style;
+        lines.push(header_line);
+
+        // Group content (if expanded)
+        if !group.collapsed {
+            for content_line in &group.lines {
+                let line = Line::from(vec![
+                    Span::styled("    ", Style::default()),
+                    Span::styled(
+                        symbols::line::VERTICAL,
+                        Style::default().fg(group.color),
+                    ),
+                    Span::styled(" ", Style::default()),
+                    Span::styled(
+                        content_line.clone(),
+                        Style::default().fg(if is_past { TEXT_DIM } else { TEXT }),
+                    ),
+                ]);
+                lines.push(line);
+            }
+        }
+    }
+
+    let total_lines = lines.len();
+
+    // Auto-scroll to keep selected group visible
+    let mut selected_line = 0;
+    let mut line_count = 0;
+    for (idx, group) in app.grouped.groups.iter().enumerate() {
+        // Skip groups that haven't started yet
+        if group.start_ms > app.position_ms {
+            continue;
+        }
+        if idx == app.selected_group {
+            selected_line = line_count;
+            break;
+        }
+        line_count += 1;
+        if !group.collapsed {
+            line_count += group.lines.len();
+        }
+    }
+
+    if selected_line >= app.scroll_offset + visible_height {
+        app.scroll_offset = selected_line.saturating_sub(visible_height) + 1;
+    } else if selected_line < app.scroll_offset {
+        app.scroll_offset = selected_line;
+    }
+
+    let visible_lines: Vec<Line> = lines
+        .into_iter()
+        .skip(app.scroll_offset)
+        .take(visible_height)
+        .collect();
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(BORDER))
+        .border_set(symbols::border::ROUNDED)
+        .padding(Padding::horizontal(1))
+        .style(Style::default().bg(Color::Rgb(30, 31, 41)));
+
+    let paragraph = Paragraph::new(visible_lines).block(block);
+    f.render_widget(paragraph, area);
+
+    if total_lines > visible_height {
+        draw_scrollbar(f, area, total_lines, app.scroll_offset, visible_height);
+    }
+}
+
+fn draw_status_grouped(f: &mut Frame, area: Rect, app: &GroupedApp) {
+    let (status_text, status_color) = if app.paused {
+        ("PAUSED", WARNING)
+    } else {
+        ("PLAYING", SUCCESS)
+    };
+
+    let view_text = if app.show_raw { "RAW" } else { "GROUPED" };
+    let speed_text = format_speed(app.speed);
+    let divider = Span::styled(" | ", Style::default().fg(SURFACE_BRIGHT));
+
+    let status_line = Line::from(vec![
+        Span::styled(
+            format!(" {} ", status_text),
+            Style::default().fg(SURFACE).bg(status_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!(" {} ", view_text),
+            Style::default().fg(SURFACE).bg(ACCENT_DIM).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(speed_text, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        divider.clone(),
+        Span::styled("v", Style::default().fg(TEXT)),
+        Span::styled(" view", Style::default().fg(TEXT_DIM)),
+        divider.clone(),
+        Span::styled("j/k", Style::default().fg(TEXT)),
+        Span::styled(" nav", Style::default().fg(TEXT_DIM)),
+        divider.clone(),
+        Span::styled("Space", Style::default().fg(TEXT)),
+        Span::styled(" play", Style::default().fg(TEXT_DIM)),
+        divider.clone(),
+        Span::styled("?", Style::default().fg(TEXT)),
+        Span::styled(" help", Style::default().fg(TEXT_DIM)),
+        divider.clone(),
+        Span::styled("q", Style::default().fg(TEXT)),
+        Span::styled(" quit", Style::default().fg(TEXT_DIM)),
+    ]);
+
+    let paragraph = Paragraph::new(status_line);
+    f.render_widget(paragraph, area);
+}
+
+// =============================================================================
+// Shared UI Components
+// =============================================================================
+
+fn draw_header_common(f: &mut Frame, area: Rect, recording: &Recording) {
+    let command = recording.command.join(" ");
+    let exit_code = recording.exit_code.map_or_else(
+        || String::from("running"),
+        |code| if code == 0 { String::from("ok") } else { format!("exit {}", code) }
+    );
+
+    let exit_style = match recording.exit_code {
+        Some(0) => Style::default().fg(SUCCESS),
+        Some(_) => Style::default().fg(Color::Rgb(255, 85, 85)),
+        None => Style::default().fg(WARNING),
+    };
+
+    let header = Line::from(vec![
+        Span::styled("ribbit", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        Span::styled(" | ", Style::default().fg(TEXT_DIM)),
+        Span::styled(command, Style::default().fg(TEXT)),
+        Span::styled(" | ", Style::default().fg(TEXT_DIM)),
+        Span::styled(exit_code, exit_style),
+    ]);
+
+    let paragraph = Paragraph::new(header);
+    f.render_widget(paragraph, area);
+}
+
+fn draw_progress_common(f: &mut Frame, area: Rect, position_ms: u64, duration_ms: u64, progress: f64) {
+    let bar_width = area.width.saturating_sub(4) as usize;
+    let filled = ((bar_width as f64) * progress) as usize;
+
+    let current = format_duration(position_ms);
+    let total = format_duration(duration_ms);
+
+    let filled_bar: String = (0..filled).map(|_| symbols::block::FULL).collect();
+    let empty_bar: String = (filled..bar_width).map(|_| symbols::line::HORIZONTAL).collect();
+
+    let progress_line = Line::from(vec![
+        Span::styled(filled_bar, Style::default().fg(ACCENT)),
+        Span::styled(empty_bar, Style::default().fg(SURFACE_BRIGHT)),
+    ]);
+
+    let time_str = format!("{} / {}", current, total);
+    let time_line = Line::from(vec![
+        Span::styled(time_str, Style::default().fg(TEXT_DIM)),
+    ]);
+
+    let block = Block::default()
+        .borders(Borders::TOP | Borders::BOTTOM)
+        .border_style(Style::default().fg(BORDER))
+        .border_set(symbols::border::Set {
+            top_left: symbols::line::ROUNDED.horizontal,
+            top_right: symbols::line::ROUNDED.horizontal,
+            bottom_left: symbols::line::ROUNDED.horizontal,
+            bottom_right: symbols::line::ROUNDED.horizontal,
+            ..symbols::border::ROUNDED
+        });
+
+    let content = vec![progress_line, time_line];
+    let paragraph = Paragraph::new(content)
+        .block(block)
+        .alignment(Alignment::Center);
+
+    f.render_widget(paragraph, area);
+}
+
+fn draw_scrollbar(f: &mut Frame, area: Rect, total_lines: usize, scroll_offset: usize, visible_height: usize) {
+    let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(Some(symbols::line::VERTICAL))
+        .track_style(Style::default().fg(SURFACE_BRIGHT))
+        .thumb_symbol(symbols::block::FULL)
+        .thumb_style(Style::default().fg(ACCENT_DIM));
+
+    let mut scrollbar_state = ScrollbarState::new(total_lines)
+        .position(scroll_offset)
+        .viewport_content_length(visible_height);
+
+    let scrollbar_area = Rect {
+        x: area.x + area.width - 2,
+        y: area.y + 1,
+        width: 1,
+        height: area.height.saturating_sub(2),
+    };
+
+    f.render_stateful_widget(scrollbar, scrollbar_area, &mut scrollbar_state);
+}
+
+fn draw_help_linear(f: &mut Frame) {
     let area = centered_rect(50, 60, f.area());
 
     let help_sections = vec![
@@ -465,6 +987,40 @@ fn draw_help(f: &mut Frame) {
         help_line("q", "Quit"),
     ];
 
+    draw_help_popup(f, area, help_sections);
+}
+
+fn draw_help_grouped(f: &mut Frame) {
+    let area = centered_rect(50, 75, f.area());
+
+    let help_sections = vec![
+        Line::from(Span::styled(
+            "Keyboard Controls",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        help_line("v", "Toggle raw / grouped view"),
+        help_line("j  k", "Navigate groups"),
+        help_line("Enter", "Expand / Collapse group"),
+        help_line("a", "Expand all groups"),
+        help_line("A", "Collapse all groups"),
+        Line::from(""),
+        help_line("Space", "Play / Pause"),
+        help_line("+  -", "Speed up / Slow down"),
+        help_line("h  l", "Skip 5 seconds"),
+        Line::from(""),
+        help_line("0", "Go to start"),
+        help_line("$", "Go to end"),
+        help_line("1-9", "Jump to 10% - 90%"),
+        Line::from(""),
+        help_line("?", "Toggle this help"),
+        help_line("q", "Quit"),
+    ];
+
+    draw_help_popup(f, area, help_sections);
+}
+
+fn draw_help_popup(f: &mut Frame, area: Rect, content: Vec<Line>) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(ACCENT_DIM))
@@ -477,7 +1033,7 @@ fn draw_help(f: &mut Frame) {
         .style(Style::default().bg(SURFACE))
         .padding(Padding::new(2, 2, 1, 1));
 
-    let paragraph = Paragraph::new(help_sections).block(block);
+    let paragraph = Paragraph::new(content).block(block);
 
     f.render_widget(ratatui::widgets::Clear, area);
     f.render_widget(paragraph, area);
@@ -520,4 +1076,22 @@ fn format_duration(ms: u64) -> String {
     let seconds = total_seconds % 60;
     let millis = (ms % 1000) / 10;
     format!("{:02}:{:02}.{:02}", minutes, seconds, millis)
+}
+
+fn format_duration_short(ms: u64) -> String {
+    let total_seconds = ms / 1000;
+    let minutes = total_seconds / 60;
+    let seconds = total_seconds % 60;
+    let tenths = (ms % 1000) / 100;
+    format!("{}:{:02}.{}", minutes, seconds, tenths)
+}
+
+fn format_speed(speed: f64) -> String {
+    if speed == 1.0 {
+        String::from("1x")
+    } else if speed >= 1.0 {
+        format!("{}x", speed as u32)
+    } else {
+        format!("{:.2}x", speed)
+    }
 }

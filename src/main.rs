@@ -1,3 +1,5 @@
+mod config;
+mod grouped;
 mod record;
 mod replay;
 mod terminal;
