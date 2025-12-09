@@ -278,6 +278,10 @@ struct GroupedApp {
     show_raw: bool,
     emulator: TerminalEmulator,
     next_event_idx: usize,
+    // Search/filter
+    search_mode: bool,
+    search_query: String,
+    filter_active: bool,
 }
 
 impl GroupedApp {
@@ -299,6 +303,76 @@ impl GroupedApp {
             show_raw: false,
             emulator: TerminalEmulator::new(width, height),
             next_event_idx: 0,
+            search_mode: false,
+            search_query: String::new(),
+            filter_active: false,
+        }
+    }
+
+    fn matches_filter(&self, group: &Group) -> bool {
+        if !self.filter_active || self.search_query.is_empty() {
+            return true;
+        }
+        let query = self.search_query.to_lowercase();
+        // Check summary
+        if group.summary.to_lowercase().contains(&query) {
+            return true;
+        }
+        // Check group name
+        if group.name.to_lowercase().contains(&query) {
+            return true;
+        }
+        // Check content lines
+        for line in &group.lines {
+            if line.to_lowercase().contains(&query) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn visible_groups(&self) -> Vec<(usize, &Group)> {
+        self.grouped.groups.iter()
+            .enumerate()
+            .filter(|(_, g)| g.start_ms <= self.position_ms && self.matches_filter(g))
+            .collect()
+    }
+
+    fn next_match(&mut self) {
+        let visible: Vec<_> = self.visible_groups();
+        if visible.is_empty() {
+            return;
+        }
+
+        // Find next group after current selection
+        for (idx, _) in &visible {
+            if *idx > self.selected_group {
+                self.selected_group = *idx;
+                return;
+            }
+        }
+        // Wrap around to first
+        if let Some((idx, _)) = visible.first() {
+            self.selected_group = *idx;
+        }
+    }
+
+    fn prev_match(&mut self) {
+        let visible: Vec<_> = self.visible_groups();
+        if visible.is_empty() {
+            return;
+        }
+
+        // Find previous group before current selection
+        for (idx, _) in visible.iter().rev() {
+            if *idx < self.selected_group {
+                self.selected_group = *idx;
+                return;
+            }
+        }
+        // Wrap around to last
+        if let Some((idx, _)) = visible.last() {
+            self.selected_group = *idx;
         }
     }
 
@@ -438,18 +512,28 @@ impl GroupedApp {
     }
 
     fn select_next(&mut self) {
-        // Only navigate to groups that have started
-        let visible_count = self.grouped.groups.iter()
-            .filter(|g| g.start_ms <= self.position_ms)
-            .count();
-        if self.selected_group < visible_count.saturating_sub(1) {
-            self.selected_group += 1;
+        // Find next visible group after current selection
+        for (idx, group) in self.grouped.groups.iter().enumerate() {
+            if idx > self.selected_group
+                && group.start_ms <= self.position_ms
+                && self.matches_filter(group)
+            {
+                self.selected_group = idx;
+                return;
+            }
         }
     }
 
     fn select_prev(&mut self) {
-        if self.selected_group > 0 {
-            self.selected_group -= 1;
+        // Find previous visible group before current selection
+        for (idx, group) in self.grouped.groups.iter().enumerate().rev() {
+            if idx < self.selected_group
+                && group.start_ms <= self.position_ms
+                && self.matches_filter(group)
+            {
+                self.selected_group = idx;
+                return;
+            }
         }
     }
 
@@ -497,8 +581,53 @@ fn run_grouped_app(
         if event::poll(Duration::from_millis(50))? {
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press {
+                    // Handle search mode input
+                    if app.search_mode {
+                        match key.code {
+                            KeyCode::Esc => {
+                                app.search_mode = false;
+                                app.search_query.clear();
+                                app.filter_active = false;
+                            }
+                            KeyCode::Enter => {
+                                app.search_mode = false;
+                                app.filter_active = !app.search_query.is_empty();
+                                // Jump to first match
+                                if app.filter_active {
+                                    let visible = app.visible_groups();
+                                    if let Some((idx, _)) = visible.first() {
+                                        app.selected_group = *idx;
+                                    }
+                                }
+                            }
+                            KeyCode::Backspace => {
+                                app.search_query.pop();
+                            }
+                            KeyCode::Char(c) => {
+                                app.search_query.push(c);
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+
+                    // Normal mode
                     match key.code {
-                        KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+                        KeyCode::Char('q') => return Ok(()),
+                        KeyCode::Esc => {
+                            if app.filter_active {
+                                app.filter_active = false;
+                                app.search_query.clear();
+                            } else {
+                                return Ok(());
+                            }
+                        }
+                        KeyCode::Char('/') => {
+                            app.search_mode = true;
+                            app.search_query.clear();
+                        }
+                        KeyCode::Char('n') => app.next_match(),
+                        KeyCode::Char('N') => app.prev_match(),
                         KeyCode::Char(' ') => app.toggle_pause(),
                         KeyCode::Char('+') | KeyCode::Char('=') => app.speed_up(),
                         KeyCode::Char('-') | KeyCode::Char('_') => app.speed_down(),
@@ -640,27 +769,51 @@ fn ui_grouped(f: &mut Frame, app: &mut GroupedApp) {
     let bg = Block::default().style(Style::default().bg(SURFACE));
     f.render_widget(bg, f.area());
 
+    // Adjust layout based on search mode
+    let constraints = if app.search_mode || app.filter_active {
+        vec![
+            Constraint::Length(1),  // Header
+            Constraint::Length(1),  // Search bar
+            Constraint::Min(5),     // Output
+            Constraint::Length(3),  // Progress
+            Constraint::Length(1),  // Status
+        ]
+    } else {
+        vec![
+            Constraint::Length(1),  // Header
+            Constraint::Min(5),     // Output
+            Constraint::Length(3),  // Progress
+            Constraint::Length(1),  // Status
+        ]
+    };
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .margin(1)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(5),
-            Constraint::Length(3),
-            Constraint::Length(1),
-        ])
+        .constraints(constraints)
         .split(f.area());
 
-    draw_header_grouped(f, chunks[0], app);
+    let (header_area, search_area, output_area, progress_area, status_area) =
+        if app.search_mode || app.filter_active {
+            (chunks[0], Some(chunks[1]), chunks[2], chunks[3], chunks[4])
+        } else {
+            (chunks[0], None, chunks[1], chunks[2], chunks[3])
+        };
 
-    if app.show_raw {
-        draw_output_raw(f, chunks[1], app);
-    } else {
-        draw_groups(f, chunks[1], app);
+    draw_header_grouped(f, header_area, app);
+
+    if let Some(area) = search_area {
+        draw_search_bar(f, area, app);
     }
 
-    draw_progress_common(f, chunks[2], app.position_ms, app.duration_ms(), app.progress());
-    draw_status_grouped(f, chunks[3], app);
+    if app.show_raw {
+        draw_output_raw(f, output_area, app);
+    } else {
+        draw_groups(f, output_area, app);
+    }
+
+    draw_progress_common(f, progress_area, app.position_ms, app.duration_ms(), app.progress());
+    draw_status_grouped(f, status_area, app);
 
     if app.show_help {
         draw_help_grouped(f);
@@ -669,6 +822,41 @@ fn ui_grouped(f: &mut Frame, app: &mut GroupedApp) {
 
 fn draw_header_grouped(f: &mut Frame, area: Rect, app: &GroupedApp) {
     draw_header_common(f, area, &app.grouped.recording);
+}
+
+fn draw_search_bar(f: &mut Frame, area: Rect, app: &GroupedApp) {
+    let match_count = app.visible_groups().len();
+    let total_count = app.grouped.groups.iter()
+        .filter(|g| g.start_ms <= app.position_ms)
+        .count();
+
+    let cursor = if app.search_mode { "_" } else { "" };
+
+    let search_line = if app.search_mode {
+        Line::from(vec![
+            Span::styled("/", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled(&app.search_query, Style::default().fg(TEXT)),
+            Span::styled(cursor, Style::default().fg(ACCENT).add_modifier(Modifier::SLOW_BLINK)),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("/", Style::default().fg(TEXT_DIM)),
+            Span::styled(&app.search_query, Style::default().fg(TEXT)),
+            Span::styled(" ", Style::default()),
+            Span::styled(
+                format!("[{}/{}]", match_count, total_count),
+                Style::default().fg(if match_count > 0 { SUCCESS } else { WARNING }),
+            ),
+            Span::styled(" ", Style::default()),
+            Span::styled("n/N", Style::default().fg(TEXT_DIM)),
+            Span::styled(" next/prev  ", Style::default().fg(SURFACE_BRIGHT)),
+            Span::styled("Esc", Style::default().fg(TEXT_DIM)),
+            Span::styled(" clear", Style::default().fg(SURFACE_BRIGHT)),
+        ])
+    };
+
+    let paragraph = Paragraph::new(search_line);
+    f.render_widget(paragraph, area);
 }
 
 fn draw_output_raw(f: &mut Frame, area: Rect, app: &mut GroupedApp) {
@@ -705,10 +893,10 @@ fn draw_groups(f: &mut Frame, area: Rect, app: &mut GroupedApp) {
     let mut lines: Vec<Line> = Vec::new();
     let visible_height = area.height.saturating_sub(2) as usize;
 
-    // Only show groups that have started
+    // Only show groups that have started and match filter
     for (idx, group) in app.grouped.groups.iter().enumerate() {
-        // Skip groups that haven't started yet
-        if group.start_ms > app.position_ms {
+        // Skip groups that haven't started yet or don't match filter
+        if group.start_ms > app.position_ms || !app.matches_filter(group) {
             continue;
         }
 
@@ -788,8 +976,8 @@ fn draw_groups(f: &mut Frame, area: Rect, app: &mut GroupedApp) {
     let mut selected_line = 0;
     let mut line_count = 0;
     for (idx, group) in app.grouped.groups.iter().enumerate() {
-        // Skip groups that haven't started yet
-        if group.start_ms > app.position_ms {
+        // Skip groups that haven't started yet or don't match filter
+        if group.start_ms > app.position_ms || !app.matches_filter(group) {
             continue;
         }
         if idx == app.selected_group {
@@ -853,8 +1041,8 @@ fn draw_status_grouped(f: &mut Frame, area: Rect, app: &GroupedApp) {
         Span::raw(" "),
         Span::styled(speed_text, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
         divider.clone(),
-        Span::styled("v", Style::default().fg(TEXT)),
-        Span::styled(" view", Style::default().fg(TEXT_DIM)),
+        Span::styled("/", Style::default().fg(TEXT)),
+        Span::styled(" search", Style::default().fg(TEXT_DIM)),
         divider.clone(),
         Span::styled("j/k", Style::default().fg(TEXT)),
         Span::styled(" nav", Style::default().fg(TEXT_DIM)),
@@ -991,7 +1179,7 @@ fn draw_help_linear(f: &mut Frame) {
 }
 
 fn draw_help_grouped(f: &mut Frame) {
-    let area = centered_rect(50, 75, f.area());
+    let area = centered_rect(50, 80, f.area());
 
     let help_sections = vec![
         Line::from(Span::styled(
@@ -1004,6 +1192,11 @@ fn draw_help_grouped(f: &mut Frame) {
         help_line("Enter", "Expand / Collapse group"),
         help_line("a", "Expand all groups"),
         help_line("A", "Collapse all groups"),
+        Line::from(""),
+        help_line("/", "Search / filter groups"),
+        help_line("n", "Next match"),
+        help_line("N", "Previous match"),
+        help_line("Esc", "Clear filter"),
         Line::from(""),
         help_line("Space", "Play / Pause"),
         help_line("+  -", "Speed up / Slow down"),
