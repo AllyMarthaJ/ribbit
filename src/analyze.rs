@@ -103,6 +103,7 @@ The configuration file defines "groups" that organize terminal output into colla
 - collapsed: Optional boolean (default true)
 - bundle: Optional boolean - if true, consecutive matches are merged into one group
 - bundle_summary: Summary template for bundled groups, use {{count}} for number of items
+- ignore: Optional boolean - if true, matches are consumed but not shown (for noisy output like progress bars)
 
 IMPORTANT RULES:
 1. Regexes must be valid Rust regex syntax
@@ -158,6 +159,7 @@ Analyze this output and generate a YAML configuration that:
 4. Identifies repeating patterns that benefit from grouping
 5. Keeps errors and failures expanded (collapsed: false)
 6. Uses bundle: true for groups that appear many times consecutively (like "Compiling" or "Downloading" lines)
+7. Uses ignore: true for noisy output like progress bars that update frequently
 
 Return ONLY the YAML configuration, no explanation. Start with ```yaml and end with ```.
 "#, command_name = command_name, output = output)

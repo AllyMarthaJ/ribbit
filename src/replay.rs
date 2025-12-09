@@ -272,6 +272,8 @@ struct GroupedApp {
     last_frame: Instant,
     show_help: bool,
     selected_group: usize,
+    /// Selected line within group (None = group header selected)
+    selected_line: Option<usize>,
     scroll_offset: usize,
     spinner_frame: usize,
     // For toggling between views
@@ -298,6 +300,7 @@ impl GroupedApp {
             last_frame: Instant::now(),
             show_help: false,
             selected_group: 0,
+            selected_line: None,
             scroll_offset: 0,
             spinner_frame: 0,
             show_raw: false,
@@ -512,7 +515,24 @@ impl GroupedApp {
     }
 
     fn select_next(&mut self) {
-        // Find next visible group after current selection
+        if let Some(group) = self.grouped.groups.get(self.selected_group) {
+            // If we're on the header of an expanded group with lines, go to first line
+            if self.selected_line.is_none() && !group.collapsed && !group.lines.is_empty() {
+                self.selected_line = Some(0);
+                return;
+            }
+
+            // If we're on a line, try to go to next line
+            if let Some(line_idx) = self.selected_line {
+                if line_idx + 1 < group.lines.len() {
+                    self.selected_line = Some(line_idx + 1);
+                    return;
+                }
+            }
+        }
+
+        // Move to next group
+        self.selected_line = None;
         for (idx, group) in self.grouped.groups.iter().enumerate() {
             if idx > self.selected_group
                 && group.start_ms <= self.position_ms
@@ -525,13 +545,31 @@ impl GroupedApp {
     }
 
     fn select_prev(&mut self) {
-        // Find previous visible group before current selection
+        // If we're on a line, go to previous line or header
+        if let Some(line_idx) = self.selected_line {
+            if line_idx > 0 {
+                self.selected_line = Some(line_idx - 1);
+                return;
+            } else {
+                // Go back to header
+                self.selected_line = None;
+                return;
+            }
+        }
+
+        // Find previous visible group
         for (idx, group) in self.grouped.groups.iter().enumerate().rev() {
             if idx < self.selected_group
                 && group.start_ms <= self.position_ms
                 && self.matches_filter(group)
             {
                 self.selected_group = idx;
+                // If the previous group is expanded, go to its last line
+                if !group.collapsed && !group.lines.is_empty() {
+                    self.selected_line = Some(group.lines.len() - 1);
+                } else {
+                    self.selected_line = None;
+                }
                 return;
             }
         }
@@ -540,6 +578,10 @@ impl GroupedApp {
     fn toggle_collapse(&mut self) {
         if let Some(group) = self.grouped.groups.get_mut(self.selected_group) {
             group.collapsed = !group.collapsed;
+            // Reset selected line when collapsing
+            if group.collapsed {
+                self.selected_line = None;
+            }
         }
     }
 
@@ -940,7 +982,8 @@ fn draw_groups(f: &mut Frame, area: Rect, app: &mut GroupedApp) {
         header_spans.push(Span::raw(" ".repeat(padding)));
         header_spans.push(Span::styled(time_str, Style::default().fg(TEXT_DIM)));
 
-        let header_style = if is_selected {
+        // Highlight header only if selected and not on a specific line
+        let header_style = if is_selected && app.selected_line.is_none() {
             Style::default().bg(HIGHLIGHT_BG)
         } else {
             Style::default()
@@ -952,8 +995,10 @@ fn draw_groups(f: &mut Frame, area: Rect, app: &mut GroupedApp) {
 
         // Group content (if expanded)
         if !group.collapsed {
-            for content_line in &group.lines {
-                let line = Line::from(vec![
+            for (line_idx, content_line) in group.lines.iter().enumerate() {
+                let is_line_selected = is_selected && app.selected_line == Some(line_idx);
+
+                let mut line = Line::from(vec![
                     Span::styled("    ", Style::default()),
                     Span::styled(
                         symbols::line::VERTICAL,
@@ -965,6 +1010,11 @@ fn draw_groups(f: &mut Frame, area: Rect, app: &mut GroupedApp) {
                         Style::default().fg(if is_past { TEXT_DIM } else { TEXT }),
                     ),
                 ]);
+
+                if is_line_selected {
+                    line.style = Style::default().bg(HIGHLIGHT_BG);
+                }
+
                 lines.push(line);
             }
         }
@@ -972,8 +1022,8 @@ fn draw_groups(f: &mut Frame, area: Rect, app: &mut GroupedApp) {
 
     let total_lines = lines.len();
 
-    // Auto-scroll to keep selected group visible
-    let mut selected_line = 0;
+    // Auto-scroll to keep selected item visible
+    let mut selected_row = 0;
     let mut line_count = 0;
     for (idx, group) in app.grouped.groups.iter().enumerate() {
         // Skip groups that haven't started yet or don't match filter
@@ -981,7 +1031,11 @@ fn draw_groups(f: &mut Frame, area: Rect, app: &mut GroupedApp) {
             continue;
         }
         if idx == app.selected_group {
-            selected_line = line_count;
+            selected_row = line_count;
+            // Add offset for selected line within group
+            if let Some(line_idx) = app.selected_line {
+                selected_row += 1 + line_idx; // +1 for header
+            }
             break;
         }
         line_count += 1;
@@ -990,10 +1044,10 @@ fn draw_groups(f: &mut Frame, area: Rect, app: &mut GroupedApp) {
         }
     }
 
-    if selected_line >= app.scroll_offset + visible_height {
-        app.scroll_offset = selected_line.saturating_sub(visible_height) + 1;
-    } else if selected_line < app.scroll_offset {
-        app.scroll_offset = selected_line;
+    if selected_row >= app.scroll_offset + visible_height {
+        app.scroll_offset = selected_row.saturating_sub(visible_height) + 1;
+    } else if selected_row < app.scroll_offset {
+        app.scroll_offset = selected_row;
     }
 
     let visible_lines: Vec<Line> = lines

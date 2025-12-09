@@ -36,6 +36,9 @@ pub struct GroupConfigRaw {
     /// Summary template for bundled groups (use {count} for number of items)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bundle_summary: Option<String>,
+    /// Ignore this group entirely (don't show in output)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignore: bool,
 }
 
 fn default_color() -> String {
@@ -57,6 +60,8 @@ pub struct GroupConfig {
     pub bundle: bool,
     /// Summary template for bundled groups (use {count} for number of items)
     pub bundle_summary: Option<String>,
+    /// Ignore this group entirely (don't show in output)
+    pub ignore: bool,
 }
 
 #[derive(Debug)]
@@ -139,6 +144,7 @@ impl GroupConfig {
             collapsed: raw.collapsed.unwrap_or(default_collapsed),
             bundle: raw.bundle,
             bundle_summary: raw.bundle_summary,
+            ignore: raw.ignore,
         })
     }
 }

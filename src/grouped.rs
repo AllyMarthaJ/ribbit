@@ -54,6 +54,13 @@ fn group_events(events: &[OutputEvent], config: &CommandConfig) -> Vec<Group> {
             match &group_config.rule {
                 GroupRule::SingleLine { pattern } => {
                     if let Some(captures) = pattern.captures(line) {
+                        // Skip ignored groups
+                        if group_config.ignore {
+                            matched = true;
+                            i += 1;
+                            break;
+                        }
+
                         let summary = expand_summary(
                             &group_config.summary_template,
                             line,
@@ -142,6 +149,12 @@ fn group_events(events: &[OutputEvent], config: &CommandConfig) -> Vec<Group> {
                             });
                             end_time = next_time;
                             i += 1;
+                        }
+
+                        // Skip ignored groups (but still consume the lines)
+                        if group_config.ignore {
+                            matched = true;
+                            break;
                         }
 
                         let summary = expand_summary(
