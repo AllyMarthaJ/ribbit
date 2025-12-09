@@ -1,6 +1,6 @@
+use crate::terminal::TerminalEmulator;
 use crate::types::Recording;
 use anyhow::{Context, Result};
-use ansi_to_tui::IntoText;
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind},
     execute,
@@ -50,8 +50,8 @@ struct App {
     speed: f64,
     /// Whether playback is paused
     paused: bool,
-    /// The accumulated output up to current position
-    output_buffer: String,
+    /// Terminal emulator for rendering output
+    emulator: TerminalEmulator,
     /// Index of the next event to process
     next_event_idx: usize,
     /// Last frame time for delta calculation
@@ -62,12 +62,15 @@ struct App {
 
 impl App {
     fn new(recording: Recording) -> Self {
+        let width = recording.terminal_size.cols as usize;
+        let height = recording.terminal_size.rows as usize;
+
         Self {
             recording,
             position_ms: 0,
             speed: 1.0,
             paused: true,
-            output_buffer: String::new(),
+            emulator: TerminalEmulator::new(width, height),
             next_event_idx: 0,
             last_frame: Instant::now(),
             show_help: false,
@@ -90,8 +93,8 @@ impl App {
         let target = position_ms.min(self.duration_ms());
 
         if target < self.position_ms {
-            // Seeking backwards - rebuild buffer from start
-            self.output_buffer.clear();
+            // Seeking backwards - reset emulator and replay from start
+            self.emulator.reset();
             self.next_event_idx = 0;
             self.position_ms = 0;
         }
@@ -102,7 +105,7 @@ impl App {
             if event.time_ms > target {
                 break;
             }
-            self.output_buffer.push_str(&event.data);
+            self.emulator.process(&event.data);
             self.next_event_idx += 1;
         }
 
@@ -128,7 +131,7 @@ impl App {
             if event.time_ms > new_position {
                 break;
             }
-            self.output_buffer.push_str(&event.data);
+            self.emulator.process(&event.data);
             self.next_event_idx += 1;
         }
 
@@ -266,18 +269,14 @@ fn ui(f: &mut Frame, app: &App) {
 }
 
 fn draw_output(f: &mut Frame, area: Rect, app: &App) {
-    // Clean up the output buffer for display
-    let cleaned = clean_for_display(&app.output_buffer);
-
-    // Parse ANSI codes and convert to ratatui text with colors
-    let text = cleaned.into_text().unwrap_or_default();
+    let lines = app.emulator.render();
 
     // Get the last N lines that fit in the area
     let visible_height = area.height.saturating_sub(2) as usize;
-    let total_lines = text.lines.len();
+    let total_lines = lines.len();
     let start = total_lines.saturating_sub(visible_height);
 
-    let visible_lines: Vec<Line> = text.lines.into_iter().skip(start).collect();
+    let visible_lines: Vec<Line> = lines.into_iter().skip(start).collect();
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -387,91 +386,4 @@ fn format_duration(ms: u64) -> String {
     let seconds = total_seconds % 60;
     let millis = (ms % 1000) / 10;
     format!("{:02}:{:02}.{:02}", minutes, seconds, millis)
-}
-
-/// Clean up output for display, handling control characters and ANSI sequences
-/// This properly handles carriage returns and clear-line sequences (like progress bars)
-fn clean_for_display(s: &str) -> String {
-    let mut lines: Vec<String> = vec![String::new()];
-    let mut pending_cr = false; // Track if we need to clear on next printable char
-
-    let mut chars = s.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        match c {
-            '\x1b' => {
-                if chars.peek() == Some(&'[') {
-                    chars.next(); // consume '['
-
-                    // Collect the CSI sequence parameters and command
-                    let mut params = String::new();
-                    while let Some(&next) = chars.peek() {
-                        if next.is_ascii_alphabetic() {
-                            chars.next();
-                            // Check if this is a clear line sequence
-                            if next == 'K' {
-                                // ESC[K, ESC[0K = clear to end of line
-                                // ESC[1K = clear to start of line
-                                // ESC[2K = clear entire line
-                                let param = params.parse::<u8>().unwrap_or(0);
-                                if param == 0 || param == 2 {
-                                    lines.last_mut().unwrap().clear();
-                                    pending_cr = false;
-                                }
-                            } else {
-                                // Keep other ANSI sequences (colors, etc)
-                                // If there's a pending CR, clear first
-                                if pending_cr {
-                                    lines.last_mut().unwrap().clear();
-                                    pending_cr = false;
-                                }
-                                let line = lines.last_mut().unwrap();
-                                line.push('\x1b');
-                                line.push('[');
-                                line.push_str(&params);
-                                line.push(next);
-                            }
-                            break;
-                        } else {
-                            params.push(chars.next().unwrap());
-                        }
-                    }
-                }
-            }
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    // CR+LF - normal line ending
-                    chars.next();
-                    lines.push(String::new());
-                    pending_cr = false;
-                } else {
-                    // Lone CR - mark that next content should overwrite
-                    pending_cr = true;
-                }
-            }
-            '\n' => {
-                lines.push(String::new());
-                pending_cr = false;
-            }
-            '\x08' => {
-                let line = lines.last_mut().unwrap();
-                if !line.is_empty() {
-                    line.pop();
-                }
-            }
-            _ if c.is_control() && c != '\t' => {
-                continue;
-            }
-            _ => {
-                // Printable character - clear line if CR was pending
-                if pending_cr {
-                    lines.last_mut().unwrap().clear();
-                    pending_cr = false;
-                }
-                lines.last_mut().unwrap().push(c);
-            }
-        }
-    }
-
-    lines.join("\n")
 }

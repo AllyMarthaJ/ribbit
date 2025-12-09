@@ -1,5 +1,6 @@
 mod record;
 mod replay;
+mod terminal;
 mod types;
 
 use anyhow::Result;
