@@ -8,15 +8,27 @@ use crossterm::{
 };
 use ratatui::{
     backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
+    symbols,
     text::{Line, Span},
-    widgets::{Block, Borders, Gauge, Paragraph},
+    widgets::{Block, Borders, Padding, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
     Frame, Terminal,
 };
 use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+// Color palette
+const ACCENT: Color = Color::Rgb(139, 233, 253);      // Cyan
+const ACCENT_DIM: Color = Color::Rgb(98, 163, 178);   // Dimmed cyan
+const SUCCESS: Color = Color::Rgb(80, 250, 123);      // Green
+const WARNING: Color = Color::Rgb(255, 184, 108);     // Orange
+const SURFACE: Color = Color::Rgb(40, 42, 54);        // Dark purple-gray
+const SURFACE_BRIGHT: Color = Color::Rgb(68, 71, 90); // Lighter surface
+const TEXT: Color = Color::Rgb(248, 248, 242);        // Off-white
+const TEXT_DIM: Color = Color::Rgb(98, 114, 164);     // Muted purple-gray
+const BORDER: Color = Color::Rgb(68, 71, 90);         // Border color
 
 pub fn run(path: &Path) -> Result<()> {
     if !io::stdout().is_terminal() {
@@ -44,20 +56,14 @@ pub fn run(path: &Path) -> Result<()> {
 
 struct App {
     recording: Recording,
-    /// Current playback position in milliseconds
     position_ms: u64,
-    /// Playback speed multiplier (1.0 = normal)
     speed: f64,
-    /// Whether playback is paused
     paused: bool,
-    /// Terminal emulator for rendering output
     emulator: TerminalEmulator,
-    /// Index of the next event to process
     next_event_idx: usize,
-    /// Last frame time for delta calculation
     last_frame: Instant,
-    /// Show help overlay
     show_help: bool,
+    scroll_offset: usize,
 }
 
 impl App {
@@ -74,6 +80,7 @@ impl App {
             next_event_idx: 0,
             last_frame: Instant::now(),
             show_help: false,
+            scroll_offset: 0,
         }
     }
 
@@ -93,13 +100,11 @@ impl App {
         let target = position_ms.min(self.duration_ms());
 
         if target < self.position_ms {
-            // Seeking backwards - reset emulator and replay from start
             self.emulator.reset();
             self.next_event_idx = 0;
             self.position_ms = 0;
         }
 
-        // Process events up to target position
         while self.next_event_idx < self.recording.events.len() {
             let event = &self.recording.events[self.next_event_idx];
             if event.time_ms > target {
@@ -125,7 +130,6 @@ impl App {
         let advance_ms = (delta.as_millis() as f64 * self.speed) as u64;
         let new_position = (self.position_ms + advance_ms).min(self.duration_ms());
 
-        // Process events up to new position
         while self.next_event_idx < self.recording.events.len() {
             let event = &self.recording.events[self.next_event_idx];
             if event.time_ms > new_position {
@@ -137,7 +141,6 @@ impl App {
 
         self.position_ms = new_position;
 
-        // Auto-pause at end
         if self.position_ms >= self.duration_ms() {
             self.paused = true;
         }
@@ -165,19 +168,16 @@ impl App {
     }
 
     fn step_forward(&mut self) {
-        // Jump to the next event
         for event in &self.recording.events {
             if event.time_ms > self.position_ms {
                 self.seek_to(event.time_ms);
                 return;
             }
         }
-        // No more events, go to end
         self.seek_to(self.duration_ms());
     }
 
     fn step_backward(&mut self) {
-        // Jump to the previous event
         let mut prev_time = 0;
         for event in &self.recording.events {
             if event.time_ms >= self.position_ms {
@@ -208,9 +208,8 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, recording: Rec
     loop {
         app.update();
 
-        terminal.draw(|f| ui(f, &app))?;
+        terminal.draw(|f| ui(f, &mut app))?;
 
-        // Poll for events with a short timeout
         if event::poll(Duration::from_millis(16))? {
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press {
@@ -243,85 +242,200 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, recording: Rec
     }
 }
 
-fn ui(f: &mut Frame, app: &App) {
+fn ui(f: &mut Frame, app: &mut App) {
+    // Main background
+    let bg = Block::default().style(Style::default().bg(SURFACE));
+    f.render_widget(bg, f.area());
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
+        .margin(1)
         .constraints([
-            Constraint::Min(3),
-            Constraint::Length(3),
-            Constraint::Length(1),
+            Constraint::Length(1),  // Header
+            Constraint::Min(5),     // Output
+            Constraint::Length(3),  // Progress
+            Constraint::Length(1),  // Status
         ])
         .split(f.area());
 
-    // Output area
-    draw_output(f, chunks[0], app);
+    draw_header(f, chunks[0], app);
+    draw_output(f, chunks[1], app);
+    draw_progress(f, chunks[2], app);
+    draw_status(f, chunks[3], app);
 
-    // Progress bar
-    draw_progress(f, chunks[1], app);
-
-    // Status line
-    draw_status(f, chunks[2], app);
-
-    // Help overlay
     if app.show_help {
         draw_help(f);
     }
 }
 
-fn draw_output(f: &mut Frame, area: Rect, app: &App) {
+fn draw_header(f: &mut Frame, area: Rect, app: &App) {
+    let command = app.recording.command.join(" ");
+    let exit_code = app.recording.exit_code.map_or_else(
+        || String::from("running"),
+        |code| if code == 0 { String::from("ok") } else { format!("exit {}", code) }
+    );
+
+    let exit_style = match app.recording.exit_code {
+        Some(0) => Style::default().fg(SUCCESS),
+        Some(_) => Style::default().fg(Color::Rgb(255, 85, 85)),
+        None => Style::default().fg(WARNING),
+    };
+
+    let header = Line::from(vec![
+        Span::styled("ribbit", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        Span::styled(" | ", Style::default().fg(TEXT_DIM)),
+        Span::styled(command, Style::default().fg(TEXT)),
+        Span::styled(" | ", Style::default().fg(TEXT_DIM)),
+        Span::styled(exit_code, exit_style),
+    ]);
+
+    let paragraph = Paragraph::new(header);
+    f.render_widget(paragraph, area);
+}
+
+fn draw_output(f: &mut Frame, area: Rect, app: &mut App) {
     let lines = app.emulator.render();
-
-    // Get the last N lines that fit in the area
-    let visible_height = area.height.saturating_sub(2) as usize;
     let total_lines = lines.len();
-    let start = total_lines.saturating_sub(visible_height);
+    let visible_height = area.height.saturating_sub(2) as usize;
 
-    let visible_lines: Vec<Line> = lines.into_iter().skip(start).collect();
+    // Auto-scroll to bottom
+    app.scroll_offset = total_lines.saturating_sub(visible_height);
+
+    let visible_lines: Vec<Line> = lines
+        .into_iter()
+        .skip(app.scroll_offset)
+        .take(visible_height)
+        .collect();
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(format!(" {} ", app.recording.command.join(" ")));
+        .border_style(Style::default().fg(BORDER))
+        .border_set(symbols::border::ROUNDED)
+        .padding(Padding::horizontal(1))
+        .style(Style::default().bg(Color::Rgb(30, 31, 41)));
 
     let paragraph = Paragraph::new(visible_lines).block(block);
     f.render_widget(paragraph, area);
+
+    // Scrollbar
+    if total_lines > visible_height {
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(Some(symbols::line::VERTICAL))
+            .track_style(Style::default().fg(SURFACE_BRIGHT))
+            .thumb_symbol(symbols::block::FULL)
+            .thumb_style(Style::default().fg(ACCENT_DIM));
+
+        let mut scrollbar_state = ScrollbarState::new(total_lines)
+            .position(app.scroll_offset)
+            .viewport_content_length(visible_height);
+
+        let scrollbar_area = Rect {
+            x: area.x + area.width - 2,
+            y: area.y + 1,
+            width: 1,
+            height: area.height.saturating_sub(2),
+        };
+
+        f.render_stateful_widget(scrollbar, scrollbar_area, &mut scrollbar_state);
+    }
 }
 
 fn draw_progress(f: &mut Frame, area: Rect, app: &App) {
     let progress = app.progress();
+    let bar_width = area.width.saturating_sub(4) as usize;
+    let filled = ((bar_width as f64) * progress) as usize;
 
-    let label = format!(
-        "{} / {}",
-        format_duration(app.position_ms),
-        format_duration(app.duration_ms())
-    );
+    // Time display
+    let current = format_duration(app.position_ms);
+    let total = format_duration(app.duration_ms());
 
-    let gauge = Gauge::default()
-        .block(Block::default().borders(Borders::ALL).title(" Progress "))
-        .gauge_style(Style::default().fg(Color::Green))
-        .ratio(progress)
-        .label(label);
+    // Build the progress bar as two separate strings
+    let filled_bar: String = (0..filled)
+        .map(|_| symbols::block::FULL)
+        .collect();
 
-    f.render_widget(gauge, area);
+    let empty_bar: String = (filled..bar_width)
+        .map(|_| symbols::line::HORIZONTAL)
+        .collect();
+
+    // Progress bar line
+    let progress_line = Line::from(vec![
+        Span::styled(filled_bar, Style::default().fg(ACCENT)),
+        Span::styled(empty_bar, Style::default().fg(SURFACE_BRIGHT)),
+    ]);
+
+    // Time line centered below
+    let time_str = format!("{} / {}", current, total);
+    let time_line = Line::from(vec![
+        Span::styled(time_str, Style::default().fg(TEXT_DIM)),
+    ]);
+
+    let block = Block::default()
+        .borders(Borders::TOP | Borders::BOTTOM)
+        .border_style(Style::default().fg(BORDER))
+        .border_set(symbols::border::Set {
+            top_left: symbols::line::ROUNDED.horizontal,
+            top_right: symbols::line::ROUNDED.horizontal,
+            bottom_left: symbols::line::ROUNDED.horizontal,
+            bottom_right: symbols::line::ROUNDED.horizontal,
+            ..symbols::border::ROUNDED
+        });
+
+    let content = vec![progress_line, time_line];
+    let paragraph = Paragraph::new(content)
+        .block(block)
+        .alignment(Alignment::Center);
+
+    f.render_widget(paragraph, area);
 }
 
 fn draw_status(f: &mut Frame, area: Rect, app: &App) {
-    let status = if app.paused { "PAUSED" } else { "PLAYING" };
-    let speed = format!("{:.2}x", app.speed);
+    let (status_text, status_color) = if app.paused {
+        ("PAUSED", WARNING)
+    } else {
+        ("PLAYING", SUCCESS)
+    };
+
+    let speed_text = if app.speed == 1.0 {
+        String::from("1x")
+    } else if app.speed >= 1.0 {
+        format!("{}x", app.speed as u32)
+    } else {
+        format!("{:.2}x", app.speed)
+    };
+
+    let divider = Span::styled(" | ", Style::default().fg(SURFACE_BRIGHT));
 
     let status_line = Line::from(vec![
         Span::styled(
-            format!(" {} ", status),
+            format!(" {} ", status_text),
             Style::default()
-                .fg(if app.paused { Color::Yellow } else { Color::Green })
+                .fg(SURFACE)
+                .bg(status_color)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(" | "),
-        Span::styled(speed, Style::default().fg(Color::Cyan)),
-        Span::raw(" | "),
-        Span::styled(
-            "Space:play  +/-:speed  ←→:5s  ,.:frame  0/$:start/end  ?:help  q:quit",
-            Style::default().fg(Color::DarkGray),
-        ),
+        Span::raw(" "),
+        Span::styled(speed_text, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        divider.clone(),
+        Span::styled("Space", Style::default().fg(TEXT)),
+        Span::styled(" play", Style::default().fg(TEXT_DIM)),
+        divider.clone(),
+        Span::styled("+/-", Style::default().fg(TEXT)),
+        Span::styled(" speed", Style::default().fg(TEXT_DIM)),
+        divider.clone(),
+        Span::styled("h/l", Style::default().fg(TEXT)),
+        Span::styled(" seek", Style::default().fg(TEXT_DIM)),
+        divider.clone(),
+        Span::styled(",/.", Style::default().fg(TEXT)),
+        Span::styled(" frame", Style::default().fg(TEXT_DIM)),
+        divider.clone(),
+        Span::styled("?", Style::default().fg(TEXT)),
+        Span::styled(" help", Style::default().fg(TEXT_DIM)),
+        divider.clone(),
+        Span::styled("q", Style::default().fg(TEXT)),
+        Span::styled(" quit", Style::default().fg(TEXT_DIM)),
     ]);
 
     let paragraph = Paragraph::new(status_line);
@@ -329,35 +443,55 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_help(f: &mut Frame) {
-    let area = centered_rect(60, 70, f.area());
+    let area = centered_rect(50, 60, f.area());
 
-    let help_text = vec![
-        Line::from(Span::styled("Keyboard Controls", Style::default().add_modifier(Modifier::BOLD))),
+    let help_sections = vec![
+        Line::from(Span::styled(
+            "Keyboard Controls",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )),
         Line::from(""),
-        Line::from("  Space      Play/Pause"),
-        Line::from("  +/=        Speed up (2x)"),
-        Line::from("  -/_        Slow down (0.5x)"),
-        Line::from("  →/l        Skip forward 5s"),
-        Line::from("  ←/h        Skip backward 5s"),
-        Line::from("  .          Next event"),
-        Line::from("  ,          Previous event"),
-        Line::from("  0/Home     Go to start"),
-        Line::from("  $/End      Go to end"),
-        Line::from("  1-9        Jump to 10%-90%"),
-        Line::from("  ?          Toggle help"),
-        Line::from("  q/Esc      Quit"),
+        help_line("Space", "Play / Pause"),
+        help_line("+  -", "Speed up / Slow down"),
+        Line::from(""),
+        help_line("h  l", "Skip 5 seconds"),
+        help_line(",  .", "Previous / Next frame"),
+        Line::from(""),
+        help_line("0", "Go to start"),
+        help_line("$", "Go to end"),
+        help_line("1-9", "Jump to 10% - 90%"),
+        Line::from(""),
+        help_line("?", "Toggle this help"),
+        help_line("q", "Quit"),
     ];
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(" Help ")
-        .style(Style::default().bg(Color::Black));
+        .border_style(Style::default().fg(ACCENT_DIM))
+        .border_set(symbols::border::ROUNDED)
+        .title(Span::styled(
+            " Help ",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ))
+        .title_alignment(Alignment::Center)
+        .style(Style::default().bg(SURFACE))
+        .padding(Padding::new(2, 2, 1, 1));
 
-    let paragraph = Paragraph::new(help_text).block(block);
+    let paragraph = Paragraph::new(help_sections).block(block);
 
-    // Clear the area first
     f.render_widget(ratatui::widgets::Clear, area);
     f.render_widget(paragraph, area);
+}
+
+fn help_line<'a>(key: &'a str, desc: &'a str) -> Line<'a> {
+    Line::from(vec![
+        Span::styled(
+            format!("{:>6}", key),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("   ", Style::default()),
+        Span::styled(desc, Style::default().fg(TEXT)),
+    ])
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
