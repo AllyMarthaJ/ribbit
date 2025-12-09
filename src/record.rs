@@ -2,11 +2,18 @@ use crate::types::{generate_recording_path, Recording, TerminalSize};
 use anyhow::Result;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use std::io::{IsTerminal, Read, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-pub fn run(args: &[String]) -> Result<()> {
+/// Recording result containing the path and exit code
+pub struct RecordingResult {
+    pub path: PathBuf,
+    pub exit_code: i32,
+}
+
+pub fn run(args: &[String]) -> Result<RecordingResult> {
     let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
     let terminal_size = TerminalSize { cols, rows };
 
@@ -163,7 +170,10 @@ pub fn run(args: &[String]) -> Result<()> {
     eprint!("\r\x1b[K");
     eprintln!("[Recording saved to {}]", recording_path.display());
 
-    std::process::exit(exit_code)
+    Ok(RecordingResult {
+        path: recording_path,
+        exit_code,
+    })
 }
 
 /// RAII guard for terminal raw mode

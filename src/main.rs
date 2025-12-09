@@ -1,3 +1,4 @@
+mod analyze;
 mod config;
 mod grouped;
 mod record;
@@ -30,6 +31,26 @@ enum Commands {
     },
     /// List recent recordings
     List,
+    /// Analyze a recording and generate grouping config
+    Analyze {
+        /// Path to the recording file
+        recording: PathBuf,
+        /// Output path (default: ~/.ribbit/config/{command}.yml)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Don't save, just print the generated config
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Record a command, then analyze it to generate config
+    Init {
+        /// Command to record and analyze
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+        /// Output path (default: ~/.ribbit/config/{command}.yml)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -42,14 +63,23 @@ fn main() -> Result<()> {
         Some(Commands::List) => {
             list_recordings()?;
         }
+        Some(Commands::Analyze { recording, output, dry_run }) => {
+            analyze::run_analyze(&recording, output.as_ref(), dry_run)?;
+        }
+        Some(Commands::Init { command, output }) => {
+            analyze::run_init(&command, output.as_ref())?;
+        }
         None => {
             if cli.args.is_empty() {
                 eprintln!("Usage: ribbit -- <command> [args...]");
                 eprintln!("       ribbit replay <recording-path>");
                 eprintln!("       ribbit list");
+                eprintln!("       ribbit analyze <recording-path>");
+                eprintln!("       ribbit init -- <command> [args...]");
                 std::process::exit(1);
             }
-            record::run(&cli.args)?;
+            let result = record::run(&cli.args)?;
+            std::process::exit(result.exit_code);
         }
     }
 

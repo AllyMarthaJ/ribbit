@@ -61,6 +61,30 @@ fn group_events(events: &[OutputEvent], config: &CommandConfig) -> Vec<Group> {
                             &[line.clone()],
                         );
 
+                        // Check if we should bundle with previous group
+                        if group_config.bundle {
+                            if let Some(last) = groups.last_mut() {
+                                if last.name == group_config.name {
+                                    // Merge into previous group
+                                    last.lines.push(line.clone());
+                                    last.events.push(OutputEvent {
+                                        time_ms,
+                                        data: line.clone(),
+                                    });
+                                    last.end_ms = time_ms;
+                                    // Update summary with bundle count
+                                    last.summary = expand_bundle_summary(
+                                        group_config.bundle_summary.as_deref(),
+                                        &group_config.name,
+                                        last.lines.len(),
+                                    );
+                                    matched = true;
+                                    i += 1;
+                                    break;
+                                }
+                            }
+                        }
+
                         groups.push(Group {
                             name: group_config.name.clone(),
                             color: group_config.color,
@@ -127,6 +151,26 @@ fn group_events(events: &[OutputEvent], config: &CommandConfig) -> Vec<Group> {
                             &group_lines,
                         );
 
+                        // Check if we should bundle with previous group
+                        if group_config.bundle {
+                            if let Some(last) = groups.last_mut() {
+                                if last.name == group_config.name {
+                                    // Merge into previous group
+                                    let item_count = count_bundle_items(last) + 1;
+                                    last.lines.extend(group_lines);
+                                    last.events.extend(group_events);
+                                    last.end_ms = end_time;
+                                    last.summary = expand_bundle_summary(
+                                        group_config.bundle_summary.as_deref(),
+                                        &group_config.name,
+                                        item_count,
+                                    );
+                                    matched = true;
+                                    break;
+                                }
+                            }
+                        }
+
                         groups.push(Group {
                             name: group_config.name.clone(),
                             color: group_config.color,
@@ -183,7 +227,31 @@ fn group_events(events: &[OutputEvent], config: &CommandConfig) -> Vec<Group> {
     groups
 }
 
-fn strip_ansi(s: &str) -> String {
+/// Expand bundle summary template, replacing {count} with the item count
+fn expand_bundle_summary(template: Option<&str>, group_name: &str, count: usize) -> String {
+    match template {
+        Some(t) => t.replace("{count}", &count.to_string()),
+        None => format!("{} ({} items)", group_name, count),
+    }
+}
+
+/// Count the number of bundled items in a group (for multi-line groups)
+/// This is a heuristic - we count based on how many times the group was merged
+fn count_bundle_items(group: &Group) -> usize {
+    // For single-line bundles, lines.len() is the count
+    // For multi-line bundles, we stored multiple items' lines together
+    // We'll use a simple heuristic: check if summary contains a count
+    if let Some(count_str) = group.summary.split('(').nth(1) {
+        if let Some(num) = count_str.split_whitespace().next() {
+            if let Ok(n) = num.parse::<usize>() {
+                return n;
+            }
+        }
+    }
+    1 // Default to 1 if we can't determine
+}
+
+pub fn strip_ansi(s: &str) -> String {
     let ansi_regex = regex::Regex::new(r"\x1b\[[0-9;]*[a-zA-Z]").unwrap();
     ansi_regex.replace_all(s, "").to_string()
 }

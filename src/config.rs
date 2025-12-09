@@ -1,10 +1,10 @@
 use anyhow::{Context, Result};
 use regex::Regex;
 use ratatui::style::Color;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ConfigFile {
     pub groups: Vec<GroupConfigRaw>,
     #[serde(default = "default_collapsed")]
@@ -15,17 +15,27 @@ fn default_collapsed() -> bool {
     true
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct GroupConfigRaw {
     pub name: String,
     #[serde(default = "default_color")]
     pub color: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pattern: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub start: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub end: Option<String>,
     #[serde(default = "default_summary")]
     pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub collapsed: Option<bool>,
+    /// Bundle consecutive matches of this group into one
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bundle: bool,
+    /// Summary template for bundled groups (use {count} for number of items)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_summary: Option<String>,
 }
 
 fn default_color() -> String {
@@ -43,6 +53,10 @@ pub struct GroupConfig {
     pub rule: GroupRule,
     pub summary_template: String,
     pub collapsed: bool,
+    /// Bundle consecutive matches into one group
+    pub bundle: bool,
+    /// Summary template for bundled groups (use {count} for number of items)
+    pub bundle_summary: Option<String>,
 }
 
 #[derive(Debug)]
@@ -123,6 +137,8 @@ impl GroupConfig {
             rule,
             summary_template: raw.summary,
             collapsed: raw.collapsed.unwrap_or(default_collapsed),
+            bundle: raw.bundle,
+            bundle_summary: raw.bundle_summary,
         })
     }
 }
@@ -130,6 +146,20 @@ impl GroupConfig {
 fn get_config_path(command: &str) -> Option<PathBuf> {
     let home = dirs::home_dir()?;
     Some(home.join(".ribbit").join("config").join(format!("{}.yml", command)))
+}
+
+/// Get the config directory, creating it if it doesn't exist
+pub fn get_config_dir() -> Result<PathBuf> {
+    let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Could not find home directory"))?;
+    let config_dir = home.join(".ribbit").join("config");
+    std::fs::create_dir_all(&config_dir)?;
+    Ok(config_dir)
+}
+
+/// Get the config path for a command
+pub fn get_config_path_for_command(command: &str) -> Result<PathBuf> {
+    let config_dir = get_config_dir()?;
+    Ok(config_dir.join(format!("{}.yml", command)))
 }
 
 fn parse_color(s: &str) -> Color {
