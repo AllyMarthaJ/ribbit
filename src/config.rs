@@ -39,6 +39,15 @@ pub struct GroupConfigRaw {
     /// Ignore this group entirely (don't show in output)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ignore: bool,
+    /// Tags for filtering and categorization
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Transform to apply to matched content
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transform: Option<String>,
+    /// Nested child groups (only for multi-line groups)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<GroupConfigRaw>,
 }
 
 fn default_color() -> String {
@@ -62,12 +71,99 @@ pub struct GroupConfig {
     pub bundle_summary: Option<String>,
     /// Ignore this group entirely (don't show in output)
     pub ignore: bool,
+    /// Tags for filtering and categorization
+    pub tags: Vec<String>,
+    /// Transform to apply to matched content
+    pub transform: Option<Transform>,
+    /// Nested child groups (only for multi-line groups)
+    pub children: Vec<GroupConfig>,
 }
 
 #[derive(Debug)]
 pub enum GroupRule {
     SingleLine { pattern: Regex },
     MultiLine { start: Regex, end: Regex },
+}
+
+/// Transforms that can be applied to matched content
+#[derive(Debug, Clone)]
+pub enum Transform {
+    /// Replace home directory with ~, shorten long paths
+    TruncatePath,
+    /// Show first and last N lines of stack traces
+    CollapseStack { keep_first: usize, keep_last: usize },
+    /// Remove consecutive duplicate lines
+    DedupeLines,
+    /// Remove timestamp prefixes
+    StripTimestamps,
+}
+
+impl Transform {
+    /// Parse a transform from a string
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_lowercase().as_str() {
+            "truncate_path" => Some(Transform::TruncatePath),
+            "collapse_stack" => Some(Transform::CollapseStack { keep_first: 3, keep_last: 2 }),
+            "dedupe_lines" => Some(Transform::DedupeLines),
+            "strip_timestamps" => Some(Transform::StripTimestamps),
+            _ => None,
+        }
+    }
+
+    /// Apply the transform to a list of lines
+    pub fn apply(&self, lines: &[String]) -> Vec<String> {
+        match self {
+            Transform::TruncatePath => {
+                let home = dirs::home_dir()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                lines.iter()
+                    .map(|line| line.replace(&home, "~"))
+                    .collect()
+            }
+            Transform::CollapseStack { keep_first, keep_last } => {
+                if lines.len() <= keep_first + keep_last {
+                    return lines.to_vec();
+                }
+                let mut result = Vec::new();
+                result.extend(lines.iter().take(*keep_first).cloned());
+                let omitted = lines.len() - keep_first - keep_last;
+                result.push(format!("    ... ({} frames omitted) ...", omitted));
+                result.extend(lines.iter().skip(lines.len() - keep_last).cloned());
+                result
+            }
+            Transform::DedupeLines => {
+                let mut result = Vec::new();
+                let mut prev: Option<&str> = None;
+                let mut repeat_count = 0;
+                for line in lines {
+                    if Some(line.as_str()) == prev {
+                        repeat_count += 1;
+                    } else {
+                        if repeat_count > 1 {
+                            result.push(format!("    ... ({} more identical lines)", repeat_count - 1));
+                        }
+                        result.push(line.clone());
+                        prev = Some(line);
+                        repeat_count = 1;
+                    }
+                }
+                if repeat_count > 1 {
+                    result.push(format!("    ... ({} more identical lines)", repeat_count - 1));
+                }
+                result
+            }
+            Transform::StripTimestamps => {
+                // Common timestamp patterns: [2024-01-01 12:34:56], 12:34:56, 2024-01-01T12:34:56
+                let ts_regex = regex::Regex::new(
+                    r"^\s*(\[?\d{4}-\d{2}-\d{2}[T ]?\d{2}:\d{2}:\d{2}(\.\d+)?\]?\s*|\d{2}:\d{2}:\d{2}(\.\d+)?\s*)"
+                ).unwrap();
+                lines.iter()
+                    .map(|line| ts_regex.replace(line, "").to_string())
+                    .collect()
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -136,6 +232,22 @@ impl GroupConfig {
             anyhow::bail!("Group '{}' must have either 'pattern' or both 'start' and 'end'", raw.name);
         };
 
+        let transform = raw.transform.as_ref().and_then(|s| Transform::parse(s));
+
+        // Recursively parse children
+        let children: Vec<GroupConfig> = raw.children
+            .into_iter()
+            .filter_map(|child| {
+                match GroupConfig::from_raw(child, default_collapsed) {
+                    Ok(gc) => Some(gc),
+                    Err(e) => {
+                        eprintln!("Warning: Skipping invalid child group: {}", e);
+                        None
+                    }
+                }
+            })
+            .collect();
+
         Ok(Self {
             name: raw.name,
             color,
@@ -145,6 +257,9 @@ impl GroupConfig {
             bundle: raw.bundle,
             bundle_summary: raw.bundle_summary,
             ignore: raw.ignore,
+            tags: raw.tags,
+            transform,
+            children,
         })
     }
 }
@@ -201,20 +316,40 @@ fn parse_color(s: &str) -> Color {
     }
 }
 
-pub fn expand_summary(template: &str, matched_line: &str, captures: Option<&regex::Captures>, lines: &[String]) -> String {
+/// Expand summary with named captures support
+/// Named captures use {name} syntax (e.g., {crate}, {version})
+pub fn expand_summary_with_captures(
+    template: &str,
+    matched_line: &str,
+    captures: Option<&regex::Captures>,
+    regex: Option<&Regex>,
+    lines: &[String]
+) -> (String, std::collections::HashMap<String, String>) {
     let mut result = template.to_string();
+    let mut named_captures = std::collections::HashMap::new();
 
     // Replace $0 with the full matched line
     result = result.replace("$0", matched_line);
 
-    // Replace $1, $2, etc. with capture groups
-    if let Some(caps) = captures {
+    // Replace numbered and named captures
+    if let (Some(caps), Some(re)) = (captures, regex) {
+        // Handle numbered captures ($1, $2, etc.)
         for i in 1..=9 {
             let placeholder = format!("${}", i);
             if let Some(m) = caps.get(i) {
                 result = result.replace(&placeholder, m.as_str());
             } else {
                 result = result.replace(&placeholder, "");
+            }
+        }
+
+        // Handle named captures ({name})
+        for name in re.capture_names().flatten() {
+            if let Some(m) = caps.name(name) {
+                let value = m.as_str().to_string();
+                let placeholder = format!("{{{}}}", name);
+                result = result.replace(&placeholder, &value);
+                named_captures.insert(name.to_string(), value);
             }
         }
     }
@@ -226,5 +361,5 @@ pub fn expand_summary(template: &str, matched_line: &str, captures: Option<&rege
     // Replace {line_count}
     result = result.replace("{line_count}", &lines.len().to_string());
 
-    result
+    (result, named_captures)
 }

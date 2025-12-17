@@ -17,6 +17,7 @@ use ratatui::{
     widgets::{Block, Borders, Padding, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
     Frame, Terminal,
 };
+use std::collections::HashSet;
 use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -284,6 +285,11 @@ struct GroupedApp {
     search_mode: bool,
     search_query: String,
     filter_active: bool,
+    // Tag filtering
+    tag_filter: Option<HashSet<String>>,
+    show_tag_menu: bool,
+    available_tags: Vec<String>,
+    tag_menu_selected: usize,
 }
 
 impl GroupedApp {
@@ -291,6 +297,16 @@ impl GroupedApp {
         let width = recording.terminal_size.cols as usize;
         let height = recording.terminal_size.rows as usize;
         let grouped = GroupedRecording::from_recording(recording, &config);
+
+        // Collect all unique tags from groups
+        let mut tag_set = HashSet::new();
+        for group in &grouped.groups {
+            for tag in &group.tags {
+                tag_set.insert(tag.clone());
+            }
+        }
+        let mut available_tags: Vec<String> = tag_set.into_iter().collect();
+        available_tags.sort();
 
         Self {
             grouped,
@@ -309,10 +325,23 @@ impl GroupedApp {
             search_mode: false,
             search_query: String::new(),
             filter_active: false,
+            tag_filter: None,
+            show_tag_menu: false,
+            available_tags,
+            tag_menu_selected: 0,
         }
     }
 
     fn matches_filter(&self, group: &Group) -> bool {
+        // Check tag filter first
+        if let Some(ref tag_filter) = self.tag_filter {
+            let has_matching_tag = group.tags.iter().any(|t| tag_filter.contains(t));
+            if !has_matching_tag {
+                return false;
+            }
+        }
+
+        // Check text search filter
         if !self.filter_active || self.search_query.is_empty() {
             return true;
         }
@@ -332,6 +361,33 @@ impl GroupedApp {
             }
         }
         false
+    }
+
+    fn toggle_tag_filter(&mut self, tag: &str) {
+        let tag_filter = self.tag_filter.get_or_insert_with(HashSet::new);
+        if tag_filter.contains(tag) {
+            tag_filter.remove(tag);
+            if tag_filter.is_empty() {
+                self.tag_filter = None;
+            }
+        } else {
+            tag_filter.insert(tag.to_string());
+        }
+    }
+
+    fn toggle_errors_only(&mut self) {
+        // Quick toggle for groups with "error" tag
+        if self.tag_filter.as_ref().map_or(false, |f| f.contains("error") && f.len() == 1) {
+            self.tag_filter = None;
+        } else {
+            let mut filter = HashSet::new();
+            filter.insert("error".to_string());
+            self.tag_filter = Some(filter);
+        }
+    }
+
+    fn clear_tag_filter(&mut self) {
+        self.tag_filter = None;
     }
 
     fn visible_groups(&self) -> Vec<(usize, &Group)> {
@@ -517,14 +573,14 @@ impl GroupedApp {
     fn select_next(&mut self) {
         if let Some(group) = self.grouped.groups.get(self.selected_group) {
             // If we're on the header of an expanded group with lines, go to first line
-            if self.selected_line.is_none() && !group.collapsed && !group.lines.is_empty() {
+            if self.selected_line.is_none() && !group.collapsed && !group.display_lines.is_empty() {
                 self.selected_line = Some(0);
                 return;
             }
 
             // If we're on a line, try to go to next line
             if let Some(line_idx) = self.selected_line {
-                if line_idx + 1 < group.lines.len() {
+                if line_idx + 1 < group.display_lines.len() {
                     self.selected_line = Some(line_idx + 1);
                     return;
                 }
@@ -565,8 +621,8 @@ impl GroupedApp {
             {
                 self.selected_group = idx;
                 // If the previous group is expanded, go to its last line
-                if !group.collapsed && !group.lines.is_empty() {
-                    self.selected_line = Some(group.lines.len() - 1);
+                if !group.collapsed && !group.display_lines.is_empty() {
+                    self.selected_line = Some(group.display_lines.len() - 1);
                 } else {
                     self.selected_line = None;
                 }
@@ -597,15 +653,6 @@ impl GroupedApp {
         }
     }
 
-    fn current_group(&self) -> Option<&Group> {
-        // Find the group that contains the current position
-        for group in &self.grouped.groups {
-            if group.is_active(self.position_ms) {
-                return Some(group);
-            }
-        }
-        None
-    }
 }
 
 fn run_grouped_app(
@@ -653,6 +700,36 @@ fn run_grouped_app(
                         continue;
                     }
 
+                    // Handle tag menu mode
+                    if app.show_tag_menu {
+                        match key.code {
+                            KeyCode::Esc | KeyCode::Char('t') => {
+                                app.show_tag_menu = false;
+                            }
+                            KeyCode::Down | KeyCode::Char('j') => {
+                                if !app.available_tags.is_empty() {
+                                    app.tag_menu_selected = (app.tag_menu_selected + 1) % app.available_tags.len();
+                                }
+                            }
+                            KeyCode::Up | KeyCode::Char('k') => {
+                                if !app.available_tags.is_empty() {
+                                    app.tag_menu_selected = app.tag_menu_selected.checked_sub(1)
+                                        .unwrap_or(app.available_tags.len() - 1);
+                                }
+                            }
+                            KeyCode::Enter | KeyCode::Char(' ') => {
+                                if let Some(tag) = app.available_tags.get(app.tag_menu_selected).cloned() {
+                                    app.toggle_tag_filter(&tag);
+                                }
+                            }
+                            KeyCode::Char('c') => {
+                                app.clear_tag_filter();
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+
                     // Normal mode
                     match key.code {
                         KeyCode::Char('q') => return Ok(()),
@@ -660,6 +737,8 @@ fn run_grouped_app(
                             if app.filter_active {
                                 app.filter_active = false;
                                 app.search_query.clear();
+                            } else if app.tag_filter.is_some() {
+                                app.tag_filter = None;
                             } else {
                                 return Ok(());
                             }
@@ -670,6 +749,13 @@ fn run_grouped_app(
                         }
                         KeyCode::Char('n') => app.next_match(),
                         KeyCode::Char('N') => app.prev_match(),
+                        KeyCode::Char('t') => {
+                            if !app.available_tags.is_empty() {
+                                app.show_tag_menu = true;
+                                app.tag_menu_selected = 0;
+                            }
+                        }
+                        KeyCode::Char('T') => app.toggle_errors_only(),
                         KeyCode::Char(' ') => app.toggle_pause(),
                         KeyCode::Char('+') | KeyCode::Char('=') => app.speed_up(),
                         KeyCode::Char('-') | KeyCode::Char('_') => app.speed_down(),
@@ -860,6 +946,10 @@ fn ui_grouped(f: &mut Frame, app: &mut GroupedApp) {
     if app.show_help {
         draw_help_grouped(f);
     }
+
+    if app.show_tag_menu {
+        draw_tag_menu(f, app);
+    }
 }
 
 fn draw_header_grouped(f: &mut Frame, area: Rect, app: &GroupedApp) {
@@ -931,6 +1021,60 @@ fn draw_output_raw(f: &mut Frame, area: Rect, app: &mut GroupedApp) {
     }
 }
 
+/// Helper to recursively render nested groups
+fn render_children(children: &[crate::grouped::Group], lines: &mut Vec<Line>, parent_color: Color, is_past: bool, depth: usize) {
+    let indent = "  ".repeat(depth * 2);
+
+    for child in children {
+        // Child header
+        let collapse_icon = if child.collapsed { "▶" } else { "▼" };
+
+        let child_header = Line::from(vec![
+            Span::styled(indent.clone(), Style::default()),
+            Span::styled(
+                symbols::line::VERTICAL,
+                Style::default().fg(parent_color),
+            ),
+            Span::styled(" ", Style::default()),
+            Span::styled(
+                format!("{} ", collapse_icon),
+                Style::default().fg(child.color),
+            ),
+            Span::styled(
+                child.summary.clone(),
+                Style::default().fg(if is_past { TEXT_DIM } else { TEXT }),
+            ),
+        ]);
+        lines.push(child_header);
+
+        // Child content (if expanded)
+        if !child.collapsed {
+            if !child.children.is_empty() {
+                // Recursively render nested children
+                render_children(&child.children, lines, child.color, is_past, depth + 1);
+            } else {
+                // Render display lines
+                let child_indent = "  ".repeat((depth + 1) * 2);
+                for content_line in &child.display_lines {
+                    let line = Line::from(vec![
+                        Span::styled(child_indent.clone(), Style::default()),
+                        Span::styled(
+                            symbols::line::VERTICAL,
+                            Style::default().fg(child.color),
+                        ),
+                        Span::styled(" ", Style::default()),
+                        Span::styled(
+                            content_line.clone(),
+                            Style::default().fg(if is_past { TEXT_DIM } else { TEXT }),
+                        ),
+                    ]);
+                    lines.push(line);
+                }
+            }
+        }
+    }
+}
+
 fn draw_groups(f: &mut Frame, area: Rect, app: &mut GroupedApp) {
     let mut lines: Vec<Line> = Vec::new();
     let visible_height = area.height.saturating_sub(2) as usize;
@@ -995,27 +1139,32 @@ fn draw_groups(f: &mut Frame, area: Rect, app: &mut GroupedApp) {
 
         // Group content (if expanded)
         if !group.collapsed {
-            for (line_idx, content_line) in group.lines.iter().enumerate() {
-                let is_line_selected = is_selected && app.selected_line == Some(line_idx);
+            // Show children if they exist, otherwise show raw lines
+            if !group.children.is_empty() {
+                render_children(&group.children, &mut lines, group.color, is_past, 1);
+            } else {
+                for (line_idx, content_line) in group.display_lines.iter().enumerate() {
+                    let is_line_selected = is_selected && app.selected_line == Some(line_idx);
 
-                let mut line = Line::from(vec![
-                    Span::styled("    ", Style::default()),
-                    Span::styled(
-                        symbols::line::VERTICAL,
-                        Style::default().fg(group.color),
-                    ),
-                    Span::styled(" ", Style::default()),
-                    Span::styled(
-                        content_line.clone(),
-                        Style::default().fg(if is_past { TEXT_DIM } else { TEXT }),
-                    ),
-                ]);
+                    let mut line = Line::from(vec![
+                        Span::styled("    ", Style::default()),
+                        Span::styled(
+                            symbols::line::VERTICAL,
+                            Style::default().fg(group.color),
+                        ),
+                        Span::styled(" ", Style::default()),
+                        Span::styled(
+                            content_line.clone(),
+                            Style::default().fg(if is_past { TEXT_DIM } else { TEXT }),
+                        ),
+                    ]);
 
-                if is_line_selected {
-                    line.style = Style::default().bg(HIGHLIGHT_BG);
+                    if is_line_selected {
+                        line.style = Style::default().bg(HIGHLIGHT_BG);
+                    }
+
+                    lines.push(line);
                 }
-
-                lines.push(line);
             }
         }
     }
@@ -1040,7 +1189,7 @@ fn draw_groups(f: &mut Frame, area: Rect, app: &mut GroupedApp) {
         }
         line_count += 1;
         if !group.collapsed {
-            line_count += group.lines.len();
+            line_count += group.display_lines.len();
         }
     }
 
@@ -1082,7 +1231,7 @@ fn draw_status_grouped(f: &mut Frame, area: Rect, app: &GroupedApp) {
     let speed_text = format_speed(app.speed);
     let divider = Span::styled(" | ", Style::default().fg(SURFACE_BRIGHT));
 
-    let status_line = Line::from(vec![
+    let mut spans = vec![
         Span::styled(
             format!(" {} ", status_text),
             Style::default().fg(SURFACE).bg(status_color).add_modifier(Modifier::BOLD),
@@ -1094,6 +1243,23 @@ fn draw_status_grouped(f: &mut Frame, area: Rect, app: &GroupedApp) {
         ),
         Span::raw(" "),
         Span::styled(speed_text, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+    ];
+
+    // Show active tag filter
+    if let Some(ref tags) = app.tag_filter {
+        let tag_list: Vec<_> = tags.iter().collect();
+        let tag_str = tag_list.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
+        spans.push(divider.clone());
+        spans.push(Span::styled(
+            format!(" [{}] ", tag_str),
+            Style::default().fg(SURFACE).bg(Color::Rgb(189, 147, 249)).add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    spans.extend(vec![
+        divider.clone(),
+        Span::styled("t", Style::default().fg(TEXT)),
+        Span::styled(" tags", Style::default().fg(TEXT_DIM)),
         divider.clone(),
         Span::styled("/", Style::default().fg(TEXT)),
         Span::styled(" search", Style::default().fg(TEXT_DIM)),
@@ -1101,15 +1267,14 @@ fn draw_status_grouped(f: &mut Frame, area: Rect, app: &GroupedApp) {
         Span::styled("j/k", Style::default().fg(TEXT)),
         Span::styled(" nav", Style::default().fg(TEXT_DIM)),
         divider.clone(),
-        Span::styled("Space", Style::default().fg(TEXT)),
-        Span::styled(" play", Style::default().fg(TEXT_DIM)),
-        divider.clone(),
         Span::styled("?", Style::default().fg(TEXT)),
         Span::styled(" help", Style::default().fg(TEXT_DIM)),
         divider.clone(),
         Span::styled("q", Style::default().fg(TEXT)),
         Span::styled(" quit", Style::default().fg(TEXT_DIM)),
     ]);
+
+    let status_line = Line::from(spans);
 
     let paragraph = Paragraph::new(status_line);
     f.render_widget(paragraph, area);
@@ -1206,6 +1371,79 @@ fn draw_scrollbar(f: &mut Frame, area: Rect, total_lines: usize, scroll_offset: 
     f.render_stateful_widget(scrollbar, scrollbar_area, &mut scrollbar_state);
 }
 
+fn draw_tag_menu(f: &mut Frame, app: &GroupedApp) {
+    let area = centered_rect(40, 50, f.area());
+
+    let mut lines: Vec<Line> = Vec::new();
+
+    lines.push(Line::from(Span::styled(
+        "Filter by Tags",
+        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(""));
+
+    if app.available_tags.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No tags defined in config",
+            Style::default().fg(TEXT_DIM),
+        )));
+    } else {
+        for (idx, tag) in app.available_tags.iter().enumerate() {
+            let is_selected = idx == app.tag_menu_selected;
+            let is_active = app.tag_filter.as_ref().map_or(false, |f| f.contains(tag));
+
+            let checkbox = if is_active { "[x]" } else { "[ ]" };
+            let prefix = if is_selected { ">" } else { " " };
+
+            let line_style = if is_selected {
+                Style::default().bg(HIGHLIGHT_BG)
+            } else {
+                Style::default()
+            };
+
+            let mut line = Line::from(vec![
+                Span::styled(prefix, Style::default().fg(ACCENT)),
+                Span::styled(" ", Style::default()),
+                Span::styled(
+                    checkbox,
+                    Style::default().fg(if is_active { SUCCESS } else { TEXT_DIM }),
+                ),
+                Span::styled(" ", Style::default()),
+                Span::styled(tag, Style::default().fg(TEXT)),
+            ]);
+            line.style = line_style;
+            lines.push(line);
+        }
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("Enter", Style::default().fg(TEXT)),
+        Span::styled(" toggle  ", Style::default().fg(TEXT_DIM)),
+        Span::styled("c", Style::default().fg(TEXT)),
+        Span::styled(" clear  ", Style::default().fg(TEXT_DIM)),
+        Span::styled("Esc", Style::default().fg(TEXT)),
+        Span::styled(" close", Style::default().fg(TEXT_DIM)),
+    ]));
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT_DIM))
+        .border_set(symbols::border::ROUNDED)
+        .title(Span::styled(
+            " Tags ",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ))
+        .title_alignment(Alignment::Center)
+        .style(Style::default().bg(SURFACE))
+        .padding(Padding::new(2, 2, 1, 1));
+
+    let paragraph = Paragraph::new(lines).block(block);
+
+    f.render_widget(ratatui::widgets::Clear, area);
+    f.render_widget(paragraph, area);
+}
+
 fn draw_help_linear(f: &mut Frame) {
     let area = centered_rect(50, 60, f.area());
 
@@ -1250,6 +1488,8 @@ fn draw_help_grouped(f: &mut Frame) {
         help_line("/", "Search / filter groups"),
         help_line("n", "Next match"),
         help_line("N", "Previous match"),
+        help_line("t", "Open tag filter menu"),
+        help_line("T", "Toggle errors only"),
         help_line("Esc", "Clear filter"),
         Line::from(""),
         help_line("Space", "Play / Pause"),
