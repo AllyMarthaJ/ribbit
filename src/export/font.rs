@@ -4,8 +4,8 @@ use image::{Rgb, RgbImage};
 use ratatui::style::Modifier;
 use std::path::Path;
 
-// Embed JetBrains Mono as default font
-const JETBRAINS_MONO: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf");
+// Embed Iosevka as default font
+const IOSEVKA: &[u8] = include_bytes!("../../assets/fonts/Iosevka-Regular.ttf");
 
 pub struct FontRenderer {
     font: Font,
@@ -23,7 +23,7 @@ impl FontRenderer {
             Font::from_bytes(font_data, FontSettings::default())
                 .map_err(|e| anyhow::anyhow!("Failed to load font from {}: {}", path.display(), e))?
         } else {
-            Font::from_bytes(JETBRAINS_MONO, FontSettings::default())
+            Font::from_bytes(IOSEVKA, FontSettings::default())
                 .map_err(|e| anyhow::anyhow!("Failed to load embedded font: {}", e))?
         };
 
