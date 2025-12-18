@@ -22,17 +22,17 @@ use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-// Color palette
-const ACCENT: Color = Color::Rgb(139, 233, 253);      // Cyan
-const ACCENT_DIM: Color = Color::Rgb(98, 163, 178);   // Dimmed cyan
-const SUCCESS: Color = Color::Rgb(80, 250, 123);      // Green
-const WARNING: Color = Color::Rgb(255, 184, 108);     // Orange
-const SURFACE: Color = Color::Rgb(40, 42, 54);        // Dark purple-gray
-const SURFACE_BRIGHT: Color = Color::Rgb(68, 71, 90); // Lighter surface
-const TEXT: Color = Color::Rgb(248, 248, 242);        // Off-white
-const TEXT_DIM: Color = Color::Rgb(98, 114, 164);     // Muted purple-gray
-const BORDER: Color = Color::Rgb(68, 71, 90);         // Border color
-const HIGHLIGHT_BG: Color = Color::Rgb(55, 58, 75);   // Highlighted row background
+// Color palette - public for export module
+pub const ACCENT: Color = Color::Rgb(139, 233, 253);      // Cyan
+pub const ACCENT_DIM: Color = Color::Rgb(98, 163, 178);   // Dimmed cyan
+pub const SUCCESS: Color = Color::Rgb(80, 250, 123);      // Green
+pub const WARNING: Color = Color::Rgb(255, 184, 108);     // Orange
+pub const SURFACE: Color = Color::Rgb(40, 42, 54);        // Dark purple-gray
+pub const SURFACE_BRIGHT: Color = Color::Rgb(68, 71, 90); // Lighter surface
+pub const TEXT: Color = Color::Rgb(248, 248, 242);        // Off-white
+pub const TEXT_DIM: Color = Color::Rgb(98, 114, 164);     // Muted purple-gray
+pub const BORDER: Color = Color::Rgb(68, 71, 90);         // Border color
+pub const HIGHLIGHT_BG: Color = Color::Rgb(55, 58, 75);   // Highlighted row background
 
 // Spinner characters for loading animation
 const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -73,20 +73,20 @@ pub fn run(path: &Path) -> Result<()> {
 // Linear (original) replay mode
 // =============================================================================
 
-struct LinearApp {
-    recording: Recording,
-    position_ms: u64,
-    speed: f64,
-    paused: bool,
-    emulator: TerminalEmulator,
-    next_event_idx: usize,
-    last_frame: Instant,
-    show_help: bool,
-    scroll_offset: usize,
+pub struct LinearApp {
+    pub recording: Recording,
+    pub position_ms: u64,
+    pub speed: f64,
+    pub paused: bool,
+    pub emulator: TerminalEmulator,
+    pub next_event_idx: usize,
+    pub last_frame: Instant,
+    pub show_help: bool,
+    pub scroll_offset: usize,
 }
 
 impl LinearApp {
-    fn new(recording: Recording) -> Self {
+    pub fn new(recording: Recording) -> Self {
         let width = recording.terminal_size.cols as usize;
         let height = recording.terminal_size.rows as usize;
 
@@ -103,11 +103,11 @@ impl LinearApp {
         }
     }
 
-    fn duration_ms(&self) -> u64 {
+    pub fn duration_ms(&self) -> u64 {
         self.recording.duration_ms
     }
 
-    fn progress(&self) -> f64 {
+    pub fn progress(&self) -> f64 {
         if self.duration_ms() == 0 {
             1.0
         } else {
@@ -115,7 +115,7 @@ impl LinearApp {
         }
     }
 
-    fn seek_to(&mut self, position_ms: u64) {
+    pub fn seek_to(&mut self, position_ms: u64) {
         let target = position_ms.min(self.duration_ms());
 
         if target < self.position_ms {
@@ -136,7 +136,7 @@ impl LinearApp {
         self.position_ms = target;
     }
 
-    fn update(&mut self) {
+    pub fn update(&mut self) {
         if self.paused {
             self.last_frame = Instant::now();
             return;
@@ -265,35 +265,35 @@ fn run_linear_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, recordi
 // Grouped replay mode
 // =============================================================================
 
-struct GroupedApp {
-    grouped: GroupedRecording,
-    position_ms: u64,
-    speed: f64,
-    paused: bool,
-    last_frame: Instant,
-    show_help: bool,
-    selected_group: usize,
+pub struct GroupedApp {
+    pub grouped: GroupedRecording,
+    pub position_ms: u64,
+    pub speed: f64,
+    pub paused: bool,
+    pub last_frame: Instant,
+    pub show_help: bool,
+    pub selected_group: usize,
     /// Selected line within group (None = group header selected)
-    selected_line: Option<usize>,
-    scroll_offset: usize,
-    spinner_frame: usize,
+    pub selected_line: Option<usize>,
+    pub scroll_offset: usize,
+    pub spinner_frame: usize,
     // For toggling between views
-    show_raw: bool,
-    emulator: TerminalEmulator,
-    next_event_idx: usize,
+    pub show_raw: bool,
+    pub emulator: TerminalEmulator,
+    pub next_event_idx: usize,
     // Search/filter
-    search_mode: bool,
-    search_query: String,
-    filter_active: bool,
+    pub search_mode: bool,
+    pub search_query: String,
+    pub filter_active: bool,
     // Tag filtering
-    tag_filter: Option<HashSet<String>>,
-    show_tag_menu: bool,
-    available_tags: Vec<String>,
-    tag_menu_selected: usize,
+    pub tag_filter: Option<HashSet<String>>,
+    pub show_tag_menu: bool,
+    pub available_tags: Vec<String>,
+    pub tag_menu_selected: usize,
 }
 
 impl GroupedApp {
-    fn new(recording: Recording, config: CommandConfig) -> Self {
+    pub fn new(recording: Recording, config: CommandConfig) -> Self {
         let width = recording.terminal_size.cols as usize;
         let height = recording.terminal_size.rows as usize;
         let grouped = GroupedRecording::from_recording(recording, &config);
@@ -435,11 +435,11 @@ impl GroupedApp {
         }
     }
 
-    fn duration_ms(&self) -> u64 {
+    pub fn duration_ms(&self) -> u64 {
         self.grouped.recording.duration_ms
     }
 
-    fn progress(&self) -> f64 {
+    pub fn progress(&self) -> f64 {
         if self.duration_ms() == 0 {
             1.0
         } else {
@@ -447,7 +447,7 @@ impl GroupedApp {
         }
     }
 
-    fn update(&mut self) {
+    pub fn update(&mut self) {
         // Update spinner
         if !self.paused {
             self.spinner_frame = (self.spinner_frame + 1) % SPINNER.len();
@@ -511,7 +511,7 @@ impl GroupedApp {
         self.seek_to(self.position_ms.saturating_sub(5000));
     }
 
-    fn seek_to(&mut self, position_ms: u64) {
+    pub fn seek_to(&mut self, position_ms: u64) {
         let target = position_ms.min(self.duration_ms());
 
         // Handle emulator seeking
@@ -791,7 +791,7 @@ fn run_grouped_app(
 // UI Drawing - Linear Mode
 // =============================================================================
 
-fn ui_linear(f: &mut Frame, app: &mut LinearApp) {
+pub fn ui_linear(f: &mut Frame, app: &mut LinearApp) {
     let bg = Block::default().style(Style::default().bg(SURFACE));
     f.render_widget(bg, f.area());
 
@@ -801,7 +801,7 @@ fn ui_linear(f: &mut Frame, app: &mut LinearApp) {
         .constraints([
             Constraint::Length(1),
             Constraint::Min(5),
-            Constraint::Length(3),
+            Constraint::Length(4),
             Constraint::Length(1),
         ])
         .split(f.area());
@@ -893,7 +893,7 @@ fn draw_status_linear(f: &mut Frame, area: Rect, app: &LinearApp) {
 // UI Drawing - Grouped Mode
 // =============================================================================
 
-fn ui_grouped(f: &mut Frame, app: &mut GroupedApp) {
+pub fn ui_grouped(f: &mut Frame, app: &mut GroupedApp) {
     let bg = Block::default().style(Style::default().bg(SURFACE));
     f.render_widget(bg, f.area());
 
@@ -903,14 +903,14 @@ fn ui_grouped(f: &mut Frame, app: &mut GroupedApp) {
             Constraint::Length(1),  // Header
             Constraint::Length(1),  // Search bar
             Constraint::Min(5),     // Output
-            Constraint::Length(3),  // Progress
+            Constraint::Length(4),  // Progress
             Constraint::Length(1),  // Status
         ]
     } else {
         vec![
             Constraint::Length(1),  // Header
             Constraint::Min(5),     // Output
-            Constraint::Length(3),  // Progress
+            Constraint::Length(4),  // Progress
             Constraint::Length(1),  // Status
         ]
     };

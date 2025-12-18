@@ -1,5 +1,6 @@
 mod analyze;
 mod config;
+mod export;
 mod grouped;
 mod record;
 mod replay;
@@ -51,6 +52,26 @@ enum Commands {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Export a recording as MP4 video
+    Export {
+        /// Path to the recording file
+        recording: PathBuf,
+        /// Output path (default: recording_name.mp4)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Frame rate (default: 60)
+        #[arg(long, default_value = "60")]
+        fps: u32,
+        /// Font size in pixels (default: 14)
+        #[arg(long, default_value = "14")]
+        font_size: f32,
+        /// Path to a custom TTF font file (default: embedded JetBrains Mono)
+        #[arg(long)]
+        font: Option<PathBuf>,
+        /// Force linear mode (ignore grouped config)
+        #[arg(long)]
+        linear: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -68,6 +89,18 @@ fn main() -> Result<()> {
         }
         Some(Commands::Init { command, output }) => {
             analyze::run_init(&command, output.as_ref())?;
+        }
+        Some(Commands::Export {
+            recording,
+            output,
+            fps,
+            font_size,
+            font,
+            linear,
+        }) => {
+            let output_path = output.unwrap_or_else(|| recording.with_extension("mp4"));
+            let config = export::ExportConfig { fps, font_size, font_path: font, linear };
+            export::run_export(&recording, &output_path, config)?;
         }
         None => {
             if cli.args.is_empty() {

@@ -17,3 +17,9 @@ ansi-to-tui = "7"
 serde_yaml = "0.9"
 regex = "1"
 reqwest = { version = "0.12", features = ["json", "blocking"] }
+
+# Video export
+fontdue = "0.9"
+image = "0.25"
+which = "7"
+indicatif = "0.17"
