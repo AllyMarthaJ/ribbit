@@ -173,13 +173,21 @@ pub fn run(path: &Path, view_mode: Option<ViewMode>, follow: bool) -> Result<()>
     let config = CommandConfig::load(command_name);
 
     // Determine initial view mode
-    let initial_mode = view_mode.unwrap_or_else(|| {
-        if config.is_some() {
-            ViewMode::Grouped
-        } else {
+    let initial_mode = match view_mode {
+        Some(ViewMode::Grouped) if config.is_none() => {
+            eprintln!("Warning: No config found for '{}', falling back to linear view.", command_name);
+            eprintln!("Run 'ribbit analyze <recording>' to generate a config for grouped view.");
             ViewMode::Linear
         }
-    });
+        Some(mode) => mode,
+        None => {
+            if config.is_some() {
+                ViewMode::Grouped
+            } else {
+                ViewMode::Linear
+            }
+        }
+    };
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();

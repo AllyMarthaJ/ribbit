@@ -490,8 +490,11 @@ fn count_bundle_items(group: &Group) -> usize {
 }
 
 pub fn strip_ansi(s: &str) -> String {
-    let ansi_regex = regex::Regex::new(r"\x1b\[[0-9;]*[a-zA-Z]").unwrap();
-    ansi_regex.replace_all(s, "").to_string()
+    use std::sync::LazyLock;
+    static ANSI_REGEX: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\x1b\[[0-9;]*[a-zA-Z]|\x1b\][^\x07]*\x07|\x1bP[^\x1b]*\x1b\\|\x1b[()][0-9A-Z]").unwrap()
+    });
+    ANSI_REGEX.replace_all(s, "").to_string()
 }
 
 impl Group {
