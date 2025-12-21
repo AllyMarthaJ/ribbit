@@ -37,6 +37,12 @@ enum Commands {
     Replay {
         /// Path to the recording file
         path: PathBuf,
+        /// View mode (plain, linear, grouped)
+        #[arg(long, short, value_enum)]
+        view: Option<ViewMode>,
+        /// Follow output (auto-scroll to bottom, useful for log-style output)
+        #[arg(long, short)]
+        follow: bool,
     },
     /// List recent recordings
     List,
@@ -73,12 +79,15 @@ enum Commands {
         /// Font size in pixels (default: 14)
         #[arg(long, default_value = "14")]
         font_size: f32,
-        /// Path to a custom TTF font file (default: embedded JetBrains Mono)
+        /// Path to a custom TTF font file (default: embedded Iosevka)
         #[arg(long)]
         font: Option<PathBuf>,
-        /// Force linear mode (ignore grouped config)
-        #[arg(long)]
-        linear: bool,
+        /// View mode (plain, linear, grouped)
+        #[arg(long, short, value_enum)]
+        view: Option<ViewMode>,
+        /// Follow output (auto-scroll to bottom, useful for log-style output)
+        #[arg(long, short = 'F')]
+        follow: bool,
     },
 }
 
@@ -86,8 +95,8 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Some(Commands::Replay { path }) => {
-            replay::run(&path)?;
+        Some(Commands::Replay { path, view, follow }) => {
+            replay::run(&path, view, follow)?;
         }
         Some(Commands::List) => {
             list_recordings()?;
@@ -104,10 +113,11 @@ fn main() -> Result<()> {
             fps,
             font_size,
             font,
-            linear,
+            view,
+            follow,
         }) => {
             let output_path = output.unwrap_or_else(|| recording.with_extension("mp4"));
-            let config = export::ExportConfig { fps, font_size, font_path: font, linear };
+            let config = export::ExportConfig { fps, font_size, font_path: font, view, follow };
             export::run_export(&recording, &output_path, config)?;
         }
         None => {
@@ -119,7 +129,7 @@ fn main() -> Result<()> {
                 eprintln!("       ribbit init -- <command> [args...]");
                 std::process::exit(1);
             }
-            let result = record::run(&cli.args)?;
+            let result = ribbit_lib::record(&cli.args)?;
             std::process::exit(result.exit_code);
         }
     }
@@ -128,7 +138,7 @@ fn main() -> Result<()> {
 }
 
 fn list_recordings() -> Result<()> {
-    let ribbit_dir = types::get_ribbit_dir()?;
+    let ribbit_dir = get_ribbit_dir()?;
 
     if !ribbit_dir.exists() {
         println!("No recordings found.");

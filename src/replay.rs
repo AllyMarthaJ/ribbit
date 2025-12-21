@@ -1,7 +1,7 @@
 use crate::config::CommandConfig;
 use crate::grouped::{Group, GroupedRecording};
-use crate::terminal::TerminalEmulator;
-use crate::types::Recording;
+use crate::ViewMode;
+use ribbit_lib::{Recording, TerminalEmulator};
 use anyhow::{Context, Result};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind},
@@ -37,7 +37,130 @@ pub const HIGHLIGHT_BG: Color = Color::Rgb(55, 58, 75);   // Highlighted row bac
 // Spinner characters for loading animation
 const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
-pub fn run(path: &Path) -> Result<()> {
+/// Format raw input bytes into displayable keystroke representation
+pub fn format_keystroke(data: &str) -> String {
+    let bytes = data.as_bytes();
+
+    if bytes.is_empty() {
+        return String::new();
+    }
+
+    // Handle escape sequences
+    if bytes[0] == 0x1b {
+        if bytes.len() == 1 {
+            return "Esc".to_string();
+        }
+
+        // Filter out terminal response sequences (not user input)
+        // These are responses from the terminal to application queries
+        match bytes.get(1) {
+            // DCS responses: ESC P ... (terminal capability responses)
+            Some(b'P') => return String::new(),
+            // CSI responses that are terminal replies, not user input
+            Some(b'[') if bytes.len() > 2 => {
+                // Check if this looks like a terminal response
+                // Responses often have format ESC [ <numbers> R (cursor position)
+                // or ESC [ > ... (DA2 response) or ESC [ ? ... $ y (DECRPM)
+                let third = bytes.get(2);
+                match third {
+                    // ESC [ > ... - DA2 response
+                    Some(b'>') => return String::new(),
+                    // ESC [ ? ... - DECRPM and other private responses
+                    Some(b'?') if bytes.iter().any(|&b| b == b'$' || b == b'y') => {
+                        return String::new();
+                    }
+                    // ESC [ <digits> ; <digits> R - cursor position report
+                    Some(c) if c.is_ascii_digit() => {
+                        if bytes.last() == Some(&b'R') {
+                            return String::new();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // OSC responses: ESC ] ... (color queries, etc.)
+            Some(b']') => return String::new(),
+            _ => {}
+        }
+
+        if bytes.len() >= 3 && bytes[1] == b'[' {
+            // CSI sequences (arrow keys, etc.)
+            return match bytes.get(2) {
+                Some(b'A') => "↑".to_string(),
+                Some(b'B') => "↓".to_string(),
+                Some(b'C') => "→".to_string(),
+                Some(b'D') => "←".to_string(),
+                Some(b'H') => "Home".to_string(),
+                Some(b'F') => "End".to_string(),
+                Some(b'3') if bytes.get(3) == Some(&b'~') => "Del".to_string(),
+                Some(b'5') if bytes.get(3) == Some(&b'~') => "PgUp".to_string(),
+                Some(b'6') if bytes.get(3) == Some(&b'~') => "PgDn".to_string(),
+                _ => String::new(), // Unknown CSI - likely terminal response, skip
+            };
+        }
+        // Application mode arrow keys (ESC O A/B/C/D)
+        if bytes.len() >= 3 && bytes[1] == b'O' {
+            return match bytes.get(2) {
+                Some(b'A') => "↑".to_string(),
+                Some(b'B') => "↓".to_string(),
+                Some(b'C') => "→".to_string(),
+                Some(b'D') => "←".to_string(),
+                Some(b'H') => "Home".to_string(),
+                Some(b'F') => "End".to_string(),
+                Some(b'P') => "F1".to_string(),
+                Some(b'Q') => "F2".to_string(),
+                Some(b'R') => "F3".to_string(),
+                Some(b'S') => "F4".to_string(),
+                _ => String::new(),
+            };
+        }
+        if bytes.len() == 2 {
+            // Alt + key
+            let ch = bytes[1] as char;
+            if ch.is_ascii_alphanumeric() {
+                return format!("Alt+{}", ch);
+            }
+        }
+        // Unknown escape sequence - probably terminal response, skip
+        return String::new();
+    }
+
+    // Handle control characters
+    if bytes.len() == 1 {
+        let b = bytes[0];
+        return match b {
+            0x00 => "Ctrl+@".to_string(),
+            b'\t' => "Tab".to_string(),        // 0x09
+            b'\n' => "⏎".to_string(),          // 0x0A
+            b'\r' => "⏎".to_string(),          // 0x0D
+            0x01..=0x1a => format!("Ctrl+{}", (b'A' + b - 1) as char),
+            0x1b => "Esc".to_string(),
+            0x1c => "Ctrl+\\".to_string(),
+            0x1d => "Ctrl+]".to_string(),
+            0x1e => "Ctrl+^".to_string(),
+            0x1f => "Ctrl+_".to_string(),
+            0x7f => "Bksp".to_string(),
+            b' ' => "␣".to_string(),
+            _ if b.is_ascii_graphic() => (b as char).to_string(),
+            _ => format!("0x{:02x}", b),
+        };
+    }
+
+    // Multi-byte: show as typed characters
+    let mut result = String::new();
+    for ch in data.chars() {
+        match ch {
+            '\r' | '\n' => result.push_str("⏎"),
+            '\t' => result.push_str("→|"),
+            ' ' => result.push('␣'),
+            c if c.is_control() => result.push_str(&format!("^{}", (c as u8 + 0x40) as char)),
+            c => result.push(c),
+        }
+    }
+    result
+}
+
+pub fn run(path: &Path, view_mode: Option<ViewMode>, follow: bool) -> Result<()> {
     if !io::stdout().is_terminal() {
         anyhow::bail!("Replay requires an interactive terminal");
     }
@@ -45,9 +168,18 @@ pub fn run(path: &Path) -> Result<()> {
     let recording = Recording::load(&path.to_path_buf())
         .with_context(|| format!("Failed to load recording from {}", path.display()))?;
 
-    // Check if we have a config for this command
+    // Check if we have a config for this command (for grouped mode)
     let command_name = recording.command.first().map(|s| s.as_str()).unwrap_or("unknown");
     let config = CommandConfig::load(command_name);
+
+    // Determine initial view mode
+    let initial_mode = view_mode.unwrap_or_else(|| {
+        if config.is_some() {
+            ViewMode::Grouped
+        } else {
+            ViewMode::Linear
+        }
+    });
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -56,11 +188,7 @@ pub fn run(path: &Path) -> Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let result = if let Some(config) = config {
-        run_grouped_app(&mut terminal, recording, config)
-    } else {
-        run_linear_app(&mut terminal, recording)
-    };
+    let result = run_unified_app(&mut terminal, recording, config, initial_mode, follow);
 
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
@@ -221,44 +349,296 @@ impl LinearApp {
     }
 }
 
-fn run_linear_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, recording: Recording) -> Result<()> {
-    let mut app = LinearApp::new(recording);
+// =============================================================================
+// Plain replay mode - minimal UI, just terminal output
+// =============================================================================
+
+pub struct PlainApp {
+    pub recording: Recording,
+    pub position_ms: u64,
+    pub speed: f64,
+    pub paused: bool,
+    pub emulator: TerminalEmulator,
+    pub next_event_idx: usize,
+    pub last_frame: Instant,
+    pub show_help: bool,
+}
+
+impl PlainApp {
+    pub fn new(recording: Recording) -> Self {
+        let width = recording.terminal_size.cols as usize;
+        let height = recording.terminal_size.rows as usize;
+
+        Self {
+            recording,
+            position_ms: 0,
+            speed: 1.0,
+            paused: true,
+            emulator: TerminalEmulator::new(width, height),
+            next_event_idx: 0,
+            last_frame: Instant::now(),
+            show_help: false,
+        }
+    }
+
+    pub fn duration_ms(&self) -> u64 {
+        self.recording.duration_ms
+    }
+
+    pub fn progress(&self) -> f64 {
+        if self.duration_ms() == 0 {
+            1.0
+        } else {
+            self.position_ms as f64 / self.duration_ms() as f64
+        }
+    }
+
+    pub fn seek_to(&mut self, position_ms: u64) {
+        let target = position_ms.min(self.duration_ms());
+
+        if target < self.position_ms {
+            self.emulator.reset();
+            self.next_event_idx = 0;
+            self.position_ms = 0;
+        }
+
+        while self.next_event_idx < self.recording.events.len() {
+            let event = &self.recording.events[self.next_event_idx];
+            if event.time_ms > target {
+                break;
+            }
+            self.emulator.process(&event.data);
+            self.next_event_idx += 1;
+        }
+
+        self.position_ms = target;
+    }
+
+    pub fn update(&mut self) {
+        if self.paused {
+            self.last_frame = Instant::now();
+            return;
+        }
+
+        let now = Instant::now();
+        let delta = now.duration_since(self.last_frame);
+        self.last_frame = now;
+
+        let advance_ms = (delta.as_millis() as f64 * self.speed) as u64;
+        let new_position = (self.position_ms + advance_ms).min(self.duration_ms());
+
+        self.seek_to(new_position);
+
+        if self.position_ms >= self.duration_ms() {
+            self.paused = true;
+        }
+    }
+
+    fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        self.last_frame = Instant::now();
+    }
+
+    fn speed_up(&mut self) {
+        self.speed = (self.speed * 2.0).min(16.0);
+    }
+
+    fn speed_down(&mut self) {
+        self.speed = (self.speed / 2.0).max(0.125);
+    }
+
+    fn skip_forward(&mut self) {
+        self.seek_to(self.position_ms.saturating_add(5000));
+    }
+
+    fn skip_backward(&mut self) {
+        self.seek_to(self.position_ms.saturating_sub(5000));
+    }
+
+    fn step_forward(&mut self) {
+        if self.next_event_idx < self.recording.events.len() {
+            let event = &self.recording.events[self.next_event_idx];
+            self.seek_to(event.time_ms);
+        }
+    }
+
+    fn step_backward(&mut self) {
+        if self.next_event_idx > 1 {
+            let event = &self.recording.events[self.next_event_idx - 2];
+            self.seek_to(event.time_ms);
+        } else {
+            self.seek_to(0);
+        }
+    }
+
+    fn restart(&mut self) {
+        self.seek_to(0);
+    }
+
+    fn go_to_end(&mut self) {
+        self.seek_to(self.duration_ms());
+    }
+
+    fn scrub(&mut self, percent: f64) {
+        let target = (self.duration_ms() as f64 * percent.clamp(0.0, 1.0)) as u64;
+        self.seek_to(target);
+    }
+}
+
+// =============================================================================
+// Unified App Runner - supports view switching
+// =============================================================================
+
+fn run_unified_app(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    recording: Recording,
+    config: Option<CommandConfig>,
+    initial_mode: ViewMode,
+    follow: bool,
+) -> Result<()> {
+    let has_config = config.is_some();
+    let mut current_mode = initial_mode;
+
+    // Create all app states
+    let mut plain_app = PlainApp::new(recording.clone());
+    let mut linear_app = LinearApp::new(recording.clone());
+    linear_app.follow_output = follow;
+    let mut grouped_app = config.map(|c| GroupedApp::new(recording.clone(), c));
 
     loop {
-        app.update();
+        // Update current app
+        match current_mode {
+            ViewMode::Plain => plain_app.update(),
+            ViewMode::Linear => linear_app.update(),
+            ViewMode::Grouped => {
+                if let Some(ref mut app) = grouped_app {
+                    app.update();
+                }
+            }
+        }
 
-        terminal.draw(|f| ui_linear(f, &mut app))?;
+        // Draw current view
+        terminal.draw(|f| match current_mode {
+            ViewMode::Plain => ui_plain(f, &mut plain_app),
+            ViewMode::Linear => ui_linear(f, &mut linear_app),
+            ViewMode::Grouped => {
+                if let Some(ref mut app) = grouped_app {
+                    ui_grouped(f, app);
+                }
+            }
+        })?;
 
-        if event::poll(Duration::from_millis(16))? {
+        let poll_ms = match current_mode {
+            ViewMode::Plain | ViewMode::Linear => 16,
+            ViewMode::Grouped => 50,
+        };
+
+        if event::poll(Duration::from_millis(poll_ms))? {
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press {
-                    match key.code {
-                        KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-                        KeyCode::Char(' ') => app.toggle_pause(),
-                        KeyCode::Char('+') | KeyCode::Char('=') => app.speed_up(),
-                        KeyCode::Char('-') | KeyCode::Char('_') => app.speed_down(),
-                        KeyCode::Right | KeyCode::Char('l') => app.skip_forward(),
-                        KeyCode::Left | KeyCode::Char('h') => app.skip_backward(),
-                        KeyCode::Char('.') => app.step_forward(),
-                        KeyCode::Char(',') => app.step_backward(),
-                        KeyCode::Home | KeyCode::Char('0') => app.restart(),
-                        KeyCode::End | KeyCode::Char('$') => app.go_to_end(),
-                        KeyCode::Char('?') => app.show_help = !app.show_help,
-                        KeyCode::Char('1') => app.scrub(0.1),
-                        KeyCode::Char('2') => app.scrub(0.2),
-                        KeyCode::Char('3') => app.scrub(0.3),
-                        KeyCode::Char('4') => app.scrub(0.4),
-                        KeyCode::Char('5') => app.scrub(0.5),
-                        KeyCode::Char('6') => app.scrub(0.6),
-                        KeyCode::Char('7') => app.scrub(0.7),
-                        KeyCode::Char('8') => app.scrub(0.8),
-                        KeyCode::Char('9') => app.scrub(0.9),
-                        _ => {}
+                    // Tab to cycle views
+                    if key.code == KeyCode::Tab {
+                        current_mode = match current_mode {
+                            ViewMode::Plain => ViewMode::Linear,
+                            ViewMode::Linear => {
+                                if has_config { ViewMode::Grouped } else { ViewMode::Plain }
+                            }
+                            ViewMode::Grouped => ViewMode::Plain,
+                        };
+                        // Sync position across apps when switching
+                        let pos = match current_mode {
+                            ViewMode::Plain => plain_app.position_ms,
+                            ViewMode::Linear => linear_app.position_ms,
+                            ViewMode::Grouped => grouped_app.as_ref().map(|a| a.position_ms).unwrap_or(0),
+                        };
+                        plain_app.seek_to(pos);
+                        linear_app.seek_to(pos);
+                        if let Some(ref mut app) = grouped_app {
+                            app.seek_to(pos);
+                        }
+                        continue;
+                    }
+
+                    // Handle input based on current mode
+                    match current_mode {
+                        ViewMode::Plain => {
+                            if handle_plain_input(&mut plain_app, key.code) {
+                                return Ok(());
+                            }
+                        }
+                        ViewMode::Linear => {
+                            if handle_linear_input(&mut linear_app, key.code) {
+                                return Ok(());
+                            }
+                        }
+                        ViewMode::Grouped => {
+                            if let Some(ref mut app) = grouped_app {
+                                if handle_grouped_input(app, key.code) {
+                                    return Ok(());
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
+}
+
+fn handle_plain_input(app: &mut PlainApp, code: KeyCode) -> bool {
+    match code {
+        KeyCode::Char('q') | KeyCode::Esc => return true,
+        KeyCode::Char(' ') => app.toggle_pause(),
+        KeyCode::Char('+') | KeyCode::Char('=') => app.speed_up(),
+        KeyCode::Char('-') | KeyCode::Char('_') => app.speed_down(),
+        KeyCode::Right | KeyCode::Char('l') => app.skip_forward(),
+        KeyCode::Left | KeyCode::Char('h') => app.skip_backward(),
+        KeyCode::Char('.') => app.step_forward(),
+        KeyCode::Char(',') => app.step_backward(),
+        KeyCode::Home | KeyCode::Char('0') => app.restart(),
+        KeyCode::End | KeyCode::Char('$') => app.go_to_end(),
+        KeyCode::Char('?') => app.show_help = !app.show_help,
+        KeyCode::Char('1') => app.scrub(0.1),
+        KeyCode::Char('2') => app.scrub(0.2),
+        KeyCode::Char('3') => app.scrub(0.3),
+        KeyCode::Char('4') => app.scrub(0.4),
+        KeyCode::Char('5') => app.scrub(0.5),
+        KeyCode::Char('6') => app.scrub(0.6),
+        KeyCode::Char('7') => app.scrub(0.7),
+        KeyCode::Char('8') => app.scrub(0.8),
+        KeyCode::Char('9') => app.scrub(0.9),
+        _ => {}
+    }
+    false
+}
+
+fn handle_linear_input(app: &mut LinearApp, code: KeyCode) -> bool {
+    match code {
+        KeyCode::Char('q') | KeyCode::Esc => return true,
+        KeyCode::Char(' ') => app.toggle_pause(),
+        KeyCode::Char('+') | KeyCode::Char('=') => app.speed_up(),
+        KeyCode::Char('-') | KeyCode::Char('_') => app.speed_down(),
+        KeyCode::Right | KeyCode::Char('l') => app.skip_forward(),
+        KeyCode::Left | KeyCode::Char('h') => app.skip_backward(),
+        KeyCode::Char('.') => app.step_forward(),
+        KeyCode::Char(',') => app.step_backward(),
+        KeyCode::Home | KeyCode::Char('0') => app.restart(),
+        KeyCode::End | KeyCode::Char('$') => app.go_to_end(),
+        KeyCode::Char('?') => app.show_help = !app.show_help,
+        KeyCode::Char('k') => app.show_keys = !app.show_keys,
+        KeyCode::Char('f') => app.follow_output = !app.follow_output,
+        KeyCode::Char('1') => app.scrub(0.1),
+        KeyCode::Char('2') => app.scrub(0.2),
+        KeyCode::Char('3') => app.scrub(0.3),
+        KeyCode::Char('4') => app.scrub(0.4),
+        KeyCode::Char('5') => app.scrub(0.5),
+        KeyCode::Char('6') => app.scrub(0.6),
+        KeyCode::Char('7') => app.scrub(0.7),
+        KeyCode::Char('8') => app.scrub(0.8),
+        KeyCode::Char('9') => app.scrub(0.9),
+        _ => {}
+    }
+    false
 }
 
 // =============================================================================
@@ -655,136 +1035,217 @@ impl GroupedApp {
 
 }
 
-fn run_grouped_app(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    recording: Recording,
-    config: CommandConfig,
-) -> Result<()> {
-    let mut app = GroupedApp::new(recording, config);
-
-    loop {
-        app.update();
-
-        terminal.draw(|f| ui_grouped(f, &mut app))?;
-
-        if event::poll(Duration::from_millis(50))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press {
-                    // Handle search mode input
-                    if app.search_mode {
-                        match key.code {
-                            KeyCode::Esc => {
-                                app.search_mode = false;
-                                app.search_query.clear();
-                                app.filter_active = false;
-                            }
-                            KeyCode::Enter => {
-                                app.search_mode = false;
-                                app.filter_active = !app.search_query.is_empty();
-                                // Jump to first match
-                                if app.filter_active {
-                                    let visible = app.visible_groups();
-                                    if let Some((idx, _)) = visible.first() {
-                                        app.selected_group = *idx;
-                                    }
-                                }
-                            }
-                            KeyCode::Backspace => {
-                                app.search_query.pop();
-                            }
-                            KeyCode::Char(c) => {
-                                app.search_query.push(c);
-                            }
-                            _ => {}
-                        }
-                        continue;
-                    }
-
-                    // Handle tag menu mode
-                    if app.show_tag_menu {
-                        match key.code {
-                            KeyCode::Esc | KeyCode::Char('t') => {
-                                app.show_tag_menu = false;
-                            }
-                            KeyCode::Down | KeyCode::Char('j') => {
-                                if !app.available_tags.is_empty() {
-                                    app.tag_menu_selected = (app.tag_menu_selected + 1) % app.available_tags.len();
-                                }
-                            }
-                            KeyCode::Up | KeyCode::Char('k') => {
-                                if !app.available_tags.is_empty() {
-                                    app.tag_menu_selected = app.tag_menu_selected.checked_sub(1)
-                                        .unwrap_or(app.available_tags.len() - 1);
-                                }
-                            }
-                            KeyCode::Enter | KeyCode::Char(' ') => {
-                                if let Some(tag) = app.available_tags.get(app.tag_menu_selected).cloned() {
-                                    app.toggle_tag_filter(&tag);
-                                }
-                            }
-                            KeyCode::Char('c') => {
-                                app.clear_tag_filter();
-                            }
-                            _ => {}
-                        }
-                        continue;
-                    }
-
-                    // Normal mode
-                    match key.code {
-                        KeyCode::Char('q') => return Ok(()),
-                        KeyCode::Esc => {
-                            if app.filter_active {
-                                app.filter_active = false;
-                                app.search_query.clear();
-                            } else if app.tag_filter.is_some() {
-                                app.tag_filter = None;
-                            } else {
-                                return Ok(());
-                            }
-                        }
-                        KeyCode::Char('/') => {
-                            app.search_mode = true;
-                            app.search_query.clear();
-                        }
-                        KeyCode::Char('n') => app.next_match(),
-                        KeyCode::Char('N') => app.prev_match(),
-                        KeyCode::Char('t') => {
-                            if !app.available_tags.is_empty() {
-                                app.show_tag_menu = true;
-                                app.tag_menu_selected = 0;
-                            }
-                        }
-                        KeyCode::Char('T') => app.toggle_errors_only(),
-                        KeyCode::Char(' ') => app.toggle_pause(),
-                        KeyCode::Char('+') | KeyCode::Char('=') => app.speed_up(),
-                        KeyCode::Char('-') | KeyCode::Char('_') => app.speed_down(),
-                        KeyCode::Right | KeyCode::Char('l') => app.skip_forward(),
-                        KeyCode::Left | KeyCode::Char('h') => app.skip_backward(),
-                        KeyCode::Down | KeyCode::Char('j') => app.select_next(),
-                        KeyCode::Up | KeyCode::Char('k') => app.select_prev(),
-                        KeyCode::Enter => app.toggle_collapse(),
-                        KeyCode::Char('a') => app.expand_all(),
-                        KeyCode::Char('A') => app.collapse_all(),
-                        KeyCode::Char('v') => app.toggle_view(),
-                        KeyCode::Home | KeyCode::Char('0') => app.restart(),
-                        KeyCode::End | KeyCode::Char('$') => app.go_to_end(),
-                        KeyCode::Char('?') => app.show_help = !app.show_help,
-                        KeyCode::Char('1') => app.scrub(0.1),
-                        KeyCode::Char('2') => app.scrub(0.2),
-                        KeyCode::Char('3') => app.scrub(0.3),
-                        KeyCode::Char('4') => app.scrub(0.4),
-                        KeyCode::Char('5') => app.scrub(0.5),
-                        KeyCode::Char('6') => app.scrub(0.6),
-                        KeyCode::Char('7') => app.scrub(0.7),
-                        KeyCode::Char('8') => app.scrub(0.8),
-                        KeyCode::Char('9') => app.scrub(0.9),
-                        _ => {}
+/// Returns true if should quit
+fn handle_grouped_input(app: &mut GroupedApp, code: KeyCode) -> bool {
+    // Handle search mode input
+    if app.search_mode {
+        match code {
+            KeyCode::Esc => {
+                app.search_mode = false;
+                app.search_query.clear();
+                app.filter_active = false;
+            }
+            KeyCode::Enter => {
+                app.search_mode = false;
+                app.filter_active = !app.search_query.is_empty();
+                if app.filter_active {
+                    let visible = app.visible_groups();
+                    if let Some((idx, _)) = visible.first() {
+                        app.selected_group = *idx;
                     }
                 }
             }
+            KeyCode::Backspace => {
+                app.search_query.pop();
+            }
+            KeyCode::Char(c) => {
+                app.search_query.push(c);
+            }
+            _ => {}
         }
+        return false;
     }
+
+    // Handle tag menu mode
+    if app.show_tag_menu {
+        match code {
+            KeyCode::Esc | KeyCode::Char('t') => {
+                app.show_tag_menu = false;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !app.available_tags.is_empty() {
+                    app.tag_menu_selected = (app.tag_menu_selected + 1) % app.available_tags.len();
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if !app.available_tags.is_empty() {
+                    app.tag_menu_selected = app.tag_menu_selected.checked_sub(1)
+                        .unwrap_or(app.available_tags.len() - 1);
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if let Some(tag) = app.available_tags.get(app.tag_menu_selected).cloned() {
+                    app.toggle_tag_filter(&tag);
+                }
+            }
+            KeyCode::Char('c') => {
+                app.clear_tag_filter();
+            }
+            _ => {}
+        }
+        return false;
+    }
+
+    // Normal mode
+    match code {
+        KeyCode::Char('q') => return true,
+        KeyCode::Esc => {
+            if app.filter_active {
+                app.filter_active = false;
+                app.search_query.clear();
+            } else if app.tag_filter.is_some() {
+                app.tag_filter = None;
+            } else {
+                return true;
+            }
+        }
+        KeyCode::Char('/') => {
+            app.search_mode = true;
+            app.search_query.clear();
+        }
+        KeyCode::Char('n') => app.next_match(),
+        KeyCode::Char('N') => app.prev_match(),
+        KeyCode::Char('t') => {
+            if !app.available_tags.is_empty() {
+                app.show_tag_menu = true;
+                app.tag_menu_selected = 0;
+            }
+        }
+        KeyCode::Char('T') => app.toggle_errors_only(),
+        KeyCode::Char(' ') => app.toggle_pause(),
+        KeyCode::Char('+') | KeyCode::Char('=') => app.speed_up(),
+        KeyCode::Char('-') | KeyCode::Char('_') => app.speed_down(),
+        KeyCode::Right | KeyCode::Char('l') => app.skip_forward(),
+        KeyCode::Left | KeyCode::Char('h') => app.skip_backward(),
+        KeyCode::Down | KeyCode::Char('j') => app.select_next(),
+        KeyCode::Up | KeyCode::Char('k') => app.select_prev(),
+        KeyCode::Enter => app.toggle_collapse(),
+        KeyCode::Char('a') => app.expand_all(),
+        KeyCode::Char('A') => app.collapse_all(),
+        KeyCode::Char('v') => app.toggle_view(),
+        KeyCode::Char('K') => app.show_keys = !app.show_keys,
+        KeyCode::Home | KeyCode::Char('0') => app.restart(),
+        KeyCode::End | KeyCode::Char('$') => app.go_to_end(),
+        KeyCode::Char('?') => app.show_help = !app.show_help,
+        KeyCode::Char('1') => app.scrub(0.1),
+        KeyCode::Char('2') => app.scrub(0.2),
+        KeyCode::Char('3') => app.scrub(0.3),
+        KeyCode::Char('4') => app.scrub(0.4),
+        KeyCode::Char('5') => app.scrub(0.5),
+        KeyCode::Char('6') => app.scrub(0.6),
+        KeyCode::Char('7') => app.scrub(0.7),
+        KeyCode::Char('8') => app.scrub(0.8),
+        KeyCode::Char('9') => app.scrub(0.9),
+        _ => {}
+    }
+    false
+}
+
+// =============================================================================
+// UI Drawing - Plain Mode (minimal, no chrome)
+// =============================================================================
+
+pub fn ui_plain(f: &mut Frame, app: &mut PlainApp) {
+    let bg = Block::default().style(Style::default().bg(SURFACE));
+    f.render_widget(bg, f.area());
+
+    // Just render the terminal output, filling the whole area
+    let lines = app.emulator.render();
+
+    let inner_bg = Block::default()
+        .style(Style::default().bg(Color::Rgb(30, 31, 41)));
+
+    let paragraph = Paragraph::new(lines).block(inner_bg);
+    f.render_widget(paragraph, f.area());
+
+    // Show minimal status in bottom-right corner
+    let status = format!(
+        " {} {} {}x ",
+        if app.paused { "⏸" } else { "▶" },
+        format_speed(app.speed),
+        format_duration(app.position_ms),
+    );
+    let status_width = status.len() as u16;
+    let status_area = Rect {
+        x: f.area().width.saturating_sub(status_width + 1),
+        y: f.area().height.saturating_sub(1),
+        width: status_width,
+        height: 1,
+    };
+    let status_widget = Paragraph::new(status)
+        .style(Style::default().fg(TEXT_DIM).bg(SURFACE_BRIGHT));
+    f.render_widget(status_widget, status_area);
+
+    if app.show_help {
+        draw_help_plain(f);
+    }
+}
+
+fn draw_help_plain(f: &mut Frame) {
+    let help_text = vec![
+        Line::from(vec![
+            Span::styled("Plain View", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("Tab", Style::default().fg(ACCENT)),
+            Span::raw("      Switch view"),
+        ]),
+        Line::from(vec![
+            Span::styled("Space", Style::default().fg(ACCENT)),
+            Span::raw("    Play/pause"),
+        ]),
+        Line::from(vec![
+            Span::styled("+/-", Style::default().fg(ACCENT)),
+            Span::raw("      Speed up/down"),
+        ]),
+        Line::from(vec![
+            Span::styled("h/l", Style::default().fg(ACCENT)),
+            Span::raw("      Skip ±5s"),
+        ]),
+        Line::from(vec![
+            Span::styled(",/.", Style::default().fg(ACCENT)),
+            Span::raw("      Step frame"),
+        ]),
+        Line::from(vec![
+            Span::styled("0/$", Style::default().fg(ACCENT)),
+            Span::raw("      Start/end"),
+        ]),
+        Line::from(vec![
+            Span::styled("1-9", Style::default().fg(ACCENT)),
+            Span::raw("      Jump to %"),
+        ]),
+        Line::from(vec![
+            Span::styled("q", Style::default().fg(ACCENT)),
+            Span::raw("        Quit"),
+        ]),
+    ];
+
+    let help_width = 28;
+    let help_height = help_text.len() as u16 + 2;
+    let area = centered_rect(help_width, help_height, f.area());
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT))
+        .border_set(symbols::border::ROUNDED)
+        .style(Style::default().bg(SURFACE));
+
+    let paragraph = Paragraph::new(help_text)
+        .block(block)
+        .alignment(Alignment::Left);
+
+    f.render_widget(paragraph, area);
 }
 
 // =============================================================================
