@@ -1313,16 +1313,22 @@ fn draw_header_linear(f: &mut Frame, area: Rect, app: &LinearApp) {
     draw_header_common(f, area, &app.recording);
 }
 
-fn draw_output_linear(f: &mut Frame, area: Rect, app: &mut LinearApp) {
+fn draw_output_linear(f: &mut Frame, area: Rect, app: &LinearApp) {
     let lines = app.emulator.render();
     let total_lines = lines.len();
     let visible_height = area.height.saturating_sub(2) as usize;
 
-    app.scroll_offset = total_lines.saturating_sub(visible_height);
+    // Follow mode: scroll to bottom (for log-style output)
+    // Non-follow mode: show from top (for fullscreen apps like vim)
+    let scroll_offset = if app.follow_output {
+        total_lines.saturating_sub(visible_height)
+    } else {
+        0
+    };
 
     let visible_lines: Vec<Line> = lines
         .into_iter()
-        .skip(app.scroll_offset)
+        .skip(scroll_offset)
         .take(visible_height)
         .collect();
 
@@ -1337,7 +1343,7 @@ fn draw_output_linear(f: &mut Frame, area: Rect, app: &mut LinearApp) {
     f.render_widget(paragraph, area);
 
     if total_lines > visible_height {
-        draw_scrollbar(f, area, total_lines, app.scroll_offset, visible_height);
+        draw_scrollbar(f, area, total_lines, scroll_offset, visible_height);
     }
 }
 
