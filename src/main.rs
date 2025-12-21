@@ -2,14 +2,22 @@ mod analyze;
 mod config;
 mod export;
 mod grouped;
-mod record;
 mod replay;
-mod terminal;
-mod types;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use ribbit_lib::get_ribbit_dir;
+use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ViewMode {
+    /// Raw terminal output with minimal UI
+    Plain,
+    /// Sequential output with progress bar
+    Linear,
+    /// Organized into collapsible groups (requires config)
+    Grouped,
+}
 
 #[derive(Parser)]
 #[command(name = "ribbit")]

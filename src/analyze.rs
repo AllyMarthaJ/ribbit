@@ -1,7 +1,6 @@
 use crate::config::{ConfigFile, get_config_path_for_command};
 use crate::grouped::strip_ansi;
-use crate::record;
-use crate::types::Recording;
+use ribbit_lib::Recording;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -362,7 +361,7 @@ pub fn run_init(command: &[String], output: Option<&PathBuf>) -> Result<()> {
     eprintln!("Recording {}...\n", command.join(" "));
 
     // Run the recording
-    let result = record::run(command)?;
+    let result = ribbit_lib::record(command)?;
 
     eprintln!();
 

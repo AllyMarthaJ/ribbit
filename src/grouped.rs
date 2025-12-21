@@ -1,5 +1,5 @@
 use crate::config::{CommandConfig, GroupRule, Transform, expand_summary_with_captures};
-use crate::types::{Recording, OutputEvent};
+use ribbit_lib::{Recording, OutputEvent};
 use ratatui::style::Color;
 use std::collections::HashMap;
 
