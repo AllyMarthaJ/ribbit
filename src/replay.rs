@@ -210,7 +210,8 @@ pub struct LinearApp {
     pub next_event_idx: usize,
     pub last_frame: Instant,
     pub show_help: bool,
-    pub scroll_offset: usize,
+    pub show_keys: bool,
+    pub follow_output: bool,
 }
 
 impl LinearApp {
@@ -227,8 +228,19 @@ impl LinearApp {
             next_event_idx: 0,
             last_frame: Instant::now(),
             show_help: false,
-            scroll_offset: 0,
+            show_keys: true,
+            follow_output: false,
         }
+    }
+
+    /// Get recent input events (within last N ms) for keystroke overlay
+    pub fn recent_inputs(&self, window_ms: u64) -> Vec<&ribbit_lib::InputEvent> {
+        let start = self.position_ms.saturating_sub(window_ms);
+        self.recording
+            .input_events
+            .iter()
+            .filter(|e| e.time_ms >= start && e.time_ms <= self.position_ms)
+            .collect()
     }
 
     pub fn duration_ms(&self) -> u64 {
@@ -670,6 +682,8 @@ pub struct GroupedApp {
     pub show_tag_menu: bool,
     pub available_tags: Vec<String>,
     pub tag_menu_selected: usize,
+    // Input visualization
+    pub show_keys: bool,
 }
 
 impl GroupedApp {
@@ -709,7 +723,19 @@ impl GroupedApp {
             show_tag_menu: false,
             available_tags,
             tag_menu_selected: 0,
+            show_keys: true,
         }
+    }
+
+    /// Get recent input events (within last N ms) for keystroke overlay
+    pub fn recent_inputs(&self, window_ms: u64) -> Vec<&ribbit_lib::InputEvent> {
+        let start = self.position_ms.saturating_sub(window_ms);
+        self.grouped
+            .recording
+            .input_events
+            .iter()
+            .filter(|e| e.time_ms >= start && e.time_ms <= self.position_ms)
+            .collect()
     }
 
     fn matches_filter(&self, group: &Group) -> bool {
@@ -1272,6 +1298,12 @@ pub fn ui_linear(f: &mut Frame, app: &mut LinearApp) {
     draw_progress_common(f, chunks[2], app.position_ms, app.duration_ms(), app.progress());
     draw_status_linear(f, chunks[3], app);
 
+    // Keystroke overlay
+    if app.show_keys {
+        let inputs = app.recent_inputs(1500);
+        draw_keystroke_overlay(f, chunks[1], &inputs, app.position_ms);
+    }
+
     if app.show_help {
         draw_help_linear(f);
     }
@@ -1403,6 +1435,12 @@ pub fn ui_grouped(f: &mut Frame, app: &mut GroupedApp) {
 
     draw_progress_common(f, progress_area, app.position_ms, app.duration_ms(), app.progress());
     draw_status_grouped(f, status_area, app);
+
+    // Keystroke overlay
+    if app.show_keys {
+        let inputs = app.recent_inputs(1500);
+        draw_keystroke_overlay(f, output_area, &inputs, app.position_ms);
+    }
 
     if app.show_help {
         draw_help_grouped(f);
@@ -1744,6 +1782,65 @@ fn draw_status_grouped(f: &mut Frame, area: Rect, app: &GroupedApp) {
 // =============================================================================
 // Shared UI Components
 // =============================================================================
+
+/// Draw keystroke overlay in the bottom-right corner of an area
+fn draw_keystroke_overlay(f: &mut Frame, area: Rect, inputs: &[&ribbit_lib::InputEvent], position_ms: u64) {
+    if inputs.is_empty() {
+        return;
+    }
+
+    // Format recent keystrokes with fade effect based on age
+    let mut spans: Vec<Span> = Vec::new();
+    let window_ms = 1500u64; // Same as the caller uses
+
+    for input in inputs.iter().rev().take(8) {
+        let formatted = format_keystroke(&input.data);
+        if formatted.is_empty() {
+            continue;
+        }
+
+        // Calculate fade: recent = bright, older = dim
+        let age_ms = position_ms.saturating_sub(input.time_ms);
+        let fade = 1.0 - (age_ms as f32 / window_ms as f32).min(1.0);
+
+        // Interpolate between TEXT and TEXT_DIM based on fade
+        let color = if fade > 0.6 {
+            TEXT
+        } else if fade > 0.3 {
+            ACCENT_DIM
+        } else {
+            TEXT_DIM
+        };
+
+        if !spans.is_empty() {
+            spans.push(Span::styled(" ", Style::default().fg(SURFACE_BRIGHT)));
+        }
+        spans.push(Span::styled(formatted, Style::default().fg(color)));
+    }
+
+    if spans.is_empty() {
+        return;
+    }
+
+    // Calculate total width
+    let total_width: usize = spans.iter().map(|s| s.content.len()).sum();
+    let overlay_width = (total_width + 4).min(area.width as usize);
+
+    // Position in bottom-right corner, inside the border
+    let overlay_area = Rect {
+        x: area.x + area.width.saturating_sub(overlay_width as u16 + 2),
+        y: area.y + area.height.saturating_sub(2),
+        width: overlay_width as u16,
+        height: 1,
+    };
+
+    let keystroke_line = Line::from(spans);
+    let paragraph = Paragraph::new(keystroke_line)
+        .style(Style::default().bg(SURFACE_BRIGHT))
+        .alignment(Alignment::Right);
+
+    f.render_widget(paragraph, overlay_area);
+}
 
 fn draw_header_common(f: &mut Frame, area: Rect, recording: &Recording) {
     let command = recording.command.join(" ");
