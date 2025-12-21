@@ -1,13 +1,18 @@
 use anyhow::{Context, Result};
 use image::RgbImage;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
 
 pub struct FfmpegEncoder {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     frame_count: u64,
+    stderr_rx: Option<mpsc::Receiver<String>>,
+    expected_width: u32,
+    expected_height: u32,
 }
 
 impl FfmpegEncoder {
@@ -43,19 +48,58 @@ impl FfmpegEncoder {
             .take()
             .context("Failed to capture ffmpeg stdin")?;
 
+        // Capture stderr in background thread so we can report errors
+        let stderr = child.stderr.take();
+        let (tx, rx) = mpsc::channel();
+        if let Some(stderr) = stderr {
+            thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                let mut lines = Vec::new();
+                for line in reader.lines().map_while(Result::ok) {
+                    lines.push(line);
+                }
+                let _ = tx.send(lines.join("\n"));
+            });
+        }
+
         Ok(Self {
             child: Some(child),
             stdin: Some(stdin),
             frame_count: 0,
+            stderr_rx: Some(rx),
+            expected_width: width,
+            expected_height: height,
         })
     }
 
     /// Write a raw RGB frame to the encoder
     pub fn write_frame(&mut self, frame: &RgbImage) -> Result<()> {
+        // Validate frame dimensions
+        if frame.width() != self.expected_width || frame.height() != self.expected_height {
+            anyhow::bail!(
+                "Frame dimensions {}x{} don't match expected {}x{}",
+                frame.width(),
+                frame.height(),
+                self.expected_width,
+                self.expected_height
+            );
+        }
+
         if let Some(ref mut stdin) = self.stdin {
-            stdin
-                .write_all(frame.as_raw())
-                .context("Failed to write frame to ffmpeg")?;
+            if let Err(e) = stdin.write_all(frame.as_raw()) {
+                // Try to get ffmpeg's error output
+                let stderr_msg = self
+                    .stderr_rx
+                    .as_ref()
+                    .and_then(|rx| rx.try_recv().ok())
+                    .unwrap_or_default();
+
+                if stderr_msg.is_empty() {
+                    return Err(e).context("Failed to write frame to ffmpeg");
+                } else {
+                    anyhow::bail!("ffmpeg error: {}\n\nWrite error: {}", stderr_msg, e);
+                }
+            }
             self.frame_count += 1;
         }
         Ok(())

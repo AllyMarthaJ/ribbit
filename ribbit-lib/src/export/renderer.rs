@@ -33,8 +33,15 @@ impl BufferRenderer {
     ) -> Result<Self> {
         let font = FontRenderer::new(font_size, font_path)?;
 
-        let width = cols as u32 * font.cell_width;
-        let height = rows as u32 * font.cell_height;
+        // Ensure even dimensions for video encoding (libx264 yuv420p requires this)
+        let width = {
+            let w = cols as u32 * font.cell_width;
+            if w % 2 == 1 { w + 1 } else { w }
+        };
+        let height = {
+            let h = rows as u32 * font.cell_height;
+            if h % 2 == 1 { h + 1 } else { h }
+        };
 
         let default_fg = color_to_rgb(fg);
         let default_bg = color_to_rgb(bg);
