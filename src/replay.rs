@@ -558,6 +558,16 @@ fn run_unified_app(
                 if key.kind == KeyEventKind::Press {
                     // Tab to cycle views
                     if key.code == KeyCode::Tab {
+                        // Capture state from current (outgoing) mode
+                        let (pos, speed, paused, show_keys) = match current_mode {
+                            ViewMode::Plain => (plain_app.position_ms, plain_app.speed, plain_app.paused, true),
+                            ViewMode::Linear => (linear_app.position_ms, linear_app.speed, linear_app.paused, linear_app.show_keys),
+                            ViewMode::Grouped => {
+                                let ga = grouped_app.as_ref();
+                                (ga.map(|a| a.position_ms).unwrap_or(0), ga.map(|a| a.speed).unwrap_or(1.0), ga.map(|a| a.paused).unwrap_or(true), ga.map(|a| a.show_keys).unwrap_or(true))
+                            }
+                        };
+
                         current_mode = match current_mode {
                             ViewMode::Plain => ViewMode::Linear,
                             ViewMode::Linear => {
@@ -565,16 +575,25 @@ fn run_unified_app(
                             }
                             ViewMode::Grouped => ViewMode::Plain,
                         };
-                        // Sync position across apps when switching
-                        let pos = match current_mode {
-                            ViewMode::Plain => plain_app.position_ms,
-                            ViewMode::Linear => linear_app.position_ms,
-                            ViewMode::Grouped => grouped_app.as_ref().map(|a| a.position_ms).unwrap_or(0),
-                        };
+
+                        // Sync state to all apps
                         plain_app.seek_to(pos);
+                        plain_app.speed = speed;
+                        plain_app.paused = paused;
+                        plain_app.last_frame = Instant::now();
+
                         linear_app.seek_to(pos);
+                        linear_app.speed = speed;
+                        linear_app.paused = paused;
+                        linear_app.show_keys = show_keys;
+                        linear_app.last_frame = Instant::now();
+
                         if let Some(ref mut app) = grouped_app {
                             app.seek_to(pos);
+                            app.speed = speed;
+                            app.paused = paused;
+                            app.show_keys = show_keys;
+                            app.last_frame = Instant::now();
                         }
                         continue;
                     }
